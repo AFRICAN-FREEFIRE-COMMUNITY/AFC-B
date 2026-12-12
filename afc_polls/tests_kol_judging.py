@@ -375,9 +375,11 @@ class KolJudgeBallotTests(TestCase):
         judge_door(other_client, self.edition, new_judge_code(other))
         judge_save(other_client, self.edition, full_ranks(self.round))
         body = self.opened().content.decode()
-        for leak in ("Secret Second", "second@example.com", "+2348011112222", "judge@example.com", "points",
-                     "panel", "count"):
+        for leak in ("Secret Second", "second@example.com", "+2348011112222", "judge@example.com", "firsts",
+                     "panel", "count", "average"):
             self.assertNotIn(leak, body)
+        # The only numbers about scoring a judge sees are what each place is worth (the server's one copy).
+        self.assertEqual(self.opened().json()["points"], [5, 4, 3, 2, 1])
         self.assertEqual(self.opened().json()["ranks"], {key: [] for key in full_ranks(self.round)})
 
     def test_signout_forgets_the_cookie(self):

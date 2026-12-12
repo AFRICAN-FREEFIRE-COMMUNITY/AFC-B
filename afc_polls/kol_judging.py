@@ -270,7 +270,7 @@ def _awards_done(ranks_by_question):
 
 
 def ballot_payload(round_, judge):
-    """{round, me, awards, ranks, saved_at, complete, awards_done} for `judge`.
+    """{round, me, awards, ranks, points, saved_at, complete, awards_done} for `judge`.
 
     Shown to the judge: their own name and ranking, the awards and their nominees (name and TikTok handle,
     alphabetical: the page's "not ranked yet" order, so the admin's order never reads as a ranking). Never another
@@ -299,6 +299,8 @@ def ballot_payload(round_, judge):
             for question in questions
         ],
         "ranks": ranks,
+        # What each place is worth (1st first), so the page shows "5 points" from this one copy, never its own.
+        "points": list(POINTS),
         "saved_at": response.submitted_at if response is not None else None,
         # Design call 2: a ranking counts only when every award has all five placed.
         "complete": bool(questions) and done == len(questions),
