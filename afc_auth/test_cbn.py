@@ -123,6 +123,10 @@ class RefreshTests(TestCase):
 
     def test_cbn_down_keeps_last_good_cbn_rows(self):
         self._refresh(RATES, NFEM, self.PROVIDER)
+        # The fixture's CBN rows carry their own date (26 Nov 2026). Dated today here, they are the RECENT last good
+        # rows this test is about; left as they are they aged past fx.CBN_STALE_DAYS on 6 Dec 2026 and the provider
+        # rightly took over, which is test_a_cbn_row_the_cbn_stopped_publishing_goes_back_to_the_provider's case.
+        FxRate.objects.filter(source="cbn").update(rate_date=timezone.localdate())
         self._refresh(None, None, self.PROVIDER)
         ngn = FxRate.objects.get(currency="NGN")
         self.assertEqual((ngn.rate, ngn.source), (Decimal("1387.00000000"), "cbn"))  # provider's 1500 did not win

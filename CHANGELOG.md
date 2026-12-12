@@ -18,6 +18,12 @@ At release time `node ~/.claude/skills/versioning/scripts/release.mjs next` prin
 rename `## Unreleased` to it, merge, then tag the merge commit. A version tag pushed with the wrong
 number is blocked before the push.
 
+## v7.33.0 - 2026-12-12
+
+### Added
+
+- Judges' vote for the KOL Awards (#671): each judge ranks the five nominees of every award with a personal link and code (no account), 1st worth 5 points down to 1 for 5th, and admins see the points and the panel's score out of 30. New public code door polls/kol-judging/<edition>/door/ (nginx code limit widened to it), ballot/ and signout/; admin addresses under polls/admin/kol-judging/<edition>/ for dates, nominees per award, a nominee added by TikTok handle, judges, codes, invitation emails and the results CSV. The creators' admin can rename a creator (PATCH {name}).
+
 ## v7.32.0 - 2026-11-28
 
 ### Added

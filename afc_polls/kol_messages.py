@@ -365,11 +365,12 @@ def _button(label, href):
     </td></tr></table>"""
 
 
-def _hosted_row(language):
-    """#650's hosted-on line, set small and centred so it reads as the footer, just above the shell's own."""
+def _hosted_row(language, text=None):
+    """#650's hosted-on line, set small and centred so it reads as the footer, just above the shell's own. `text`
+    replaces the nominations' sentence (the judges' invitation says judging, #671)."""
     return f"""
   <tr><td style="{_PAD}padding-top:34px;text-align:center;">
-    <div style="font-size:12px;line-height:1.7;color:#6b7a71;">{_nowrap_hyphens(_esc(CODE_HOSTED[language]))}</div>
+    <div style="font-size:12px;line-height:1.7;color:#6b7a71;">{_nowrap_hyphens(_esc(text or CODE_HOSTED[language]))}</div>
   </td></tr>"""
 
 
@@ -389,7 +390,17 @@ def code_email(creator, code, link, closes_at, edition_title):
     subject = CODE_SUBJECT[language].format(title=title)
     with_date, without_date = UNTIL[language]
     rules = words["rules"] + [with_date.format(date=_date(closes_at, language)) if closes_at else without_date]
-    page = link.split("#", 1)[0]    # the nominations page without the code (the code rides after "#", design 5.4)
+    rows = _code_email_rows(words, title=title, name=creator.name, code=code, link=link, rules=rules,
+                            private=PRIVATE[language], button=CODE_BUTTON[language], hosted=CODE_HOSTED[language])
+    return subject, _shell(rows, language, words["preheader"].format(title=title)), language
+
+
+def _code_email_rows(words, *, title, name, code, link, rules, private, button, hosted):
+    """The rows of an email that carries a personal code (#660 layout): the intro, the code on its own surface, the
+    button, the fallback words, the numbered rules, the private note and the hosted-on footer. One layout for the
+    creators' code email (code_email) and the judges' invitation (judge_code_email, #671); `words` holds the
+    eyebrow, heading, hi, intro, code_label, fallback, page, rules_title and private_title of each."""
+    page = link.split("#", 1)[0]    # the page without the code (the code rides after "#", design 5.4)
     page_link = (f'<a href="{_esc(page)}" style="color:{_ACCENT};text-decoration:underline;">'
                  f'{_esc(words["page"])}</a>')
     fallback = _esc(words["fallback"]).replace(_esc("{page}"), page_link)
@@ -398,8 +409,8 @@ def code_email(creator, code, link, closes_at, edition_title):
         <td width="26" valign="top" style="width:26px;padding:7px 0;font-size:14px;line-height:1.6;font-weight:800;color:{_ACCENT};">{n}</td>
         <td valign="top" style="padding:7px 0;font-size:14px;line-height:1.6;color:{_TEXT};">{_esc(rule)}</td>
       </tr>""" for n, rule in enumerate(rules, 1))
-    rows = _intro_rows(words["eyebrow"], words["heading"].format(title=title),
-                       words["hi"].format(name=creator.name), words["intro"].format(title=title)) + f"""
+    return _intro_rows(words["eyebrow"], words["heading"].format(title=title),
+                       words["hi"].format(name=name), words["intro"].format(title=title)) + f"""
   <tr><td style="{_PAD}padding-top:26px;">
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
       <td bgcolor="{_CODE_SURFACE}" align="center" style="background-color:{_CODE_SURFACE};background-image:{_CODE_WASH};border-radius:14px;padding:22px 16px;text-align:center;">
@@ -408,7 +419,7 @@ def code_email(creator, code, link, closes_at, edition_title):
       </td>
     </tr></table>
   </td></tr>
-  <tr><td style="{_PAD}padding-top:18px;" align="center">{_button(CODE_BUTTON[language], link)}
+  <tr><td style="{_PAD}padding-top:18px;" align="center">{_button(button, link)}
   </td></tr>
   <tr><td style="{_PAD}padding-top:14px;text-align:center;">
     <div style="font-size:13px;line-height:1.6;color:{_MUTED};">{fallback}</div>
@@ -422,11 +433,10 @@ def code_email(creator, code, link, closes_at, edition_title):
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
       <td bgcolor="{_SURFACE}" style="background-color:{_SURFACE};border-radius:14px;padding:18px 20px;">
         <div style="font-size:14px;font-weight:700;color:{_GOLD};">{_esc(words["private_title"])}</div>
-        <div style="font-size:14px;line-height:1.6;color:{_TEXT};margin-top:6px;">{_esc(PRIVATE[language])}</div>
+        <div style="font-size:14px;line-height:1.6;color:{_TEXT};margin-top:6px;">{_esc(private)}</div>
       </td>
     </tr></table>
-  </td></tr>{_hosted_row(language)}"""
-    return subject, _shell(rows, language, words["preheader"].format(title=title)), language
+  </td></tr>{_hosted_row(None, hosted)}"""
 
 
 def picks_email(creator, edition_title, awards, closes_at=None, page_link=None):
@@ -478,3 +488,66 @@ def picks_email(creator, edition_title, awards, closes_at=None, page_link=None):
     <div style="font-size:14px;line-height:1.65;color:{_TEXT};">{_esc(words["change"])} {_esc(until)}</div>
   </td></tr>{button}{_hosted_row(language)}"""
     return subject, _shell(rows, language, words["preheader"].format(title=title)), language
+
+
+# ── The judges' invitation (#671, owner 11 Dec 2026) ──
+# Owner's picks: each judge ranks all five nominees in every award (5 / 4 / 3 / 2 / 1 points) with a personal link and
+# code. Same voice as the creators' invitation (#650: official, Garena's own ceremony, not a third party), English first
+# (owner, 10 Dec 2026: other languages wait for the one translation pass). The copied text never names AFC; the email
+# adds where judging is hosted, because it arrives from info@africanfreefirecommunity.com. The panel is blind, so both
+# say the ranking is private. Consumed by kol_judging.admin_judge_code (Copy message) and kol_emails (the email).
+JUDGE_TEMPLATE = (
+    "Hi {name}, this is your official invitation to judge the {title}, Garena's own official awards ceremony for "
+    "Free Fire creators. It is not a third-party award.\n"
+    "In each of the six awards, rank all five nominees from 1st to 5th: 1st is worth 5 points, 2nd 4, 3rd 3, 4th 2 "
+    "and 5th 1. Your ranking counts once all six awards are fully ranked.\n"
+    "Open your personal ranking here: {link}\n"
+    "Your code: {code}\n"
+    "{private} {until}"
+)
+JUDGE_PRIVATE = ("This link and code are yours alone, so please do not share them. Your ranking is private: no other "
+                 "judge sees it.")
+JUDGE_UNTIL = ("You can change your ranking until {date} (UTC).", "You can change your ranking until judging closes.")
+JUDGE_HOSTED = ("The official judging for Garena's KOL Awards is hosted on the African Freefire Community website "
+                "(africanfreefirecommunity.com), which sends this email.")
+JUDGE_SUBJECT = "Official invitation: judge the {title}"
+JUDGE_TEXT = {
+    "preheader": "Your personal code to judge the {title} is inside.",
+    "eyebrow": "Official invitation",
+    "heading": "Judge the {title}",
+    "hi": "Hi {name},",
+    "intro": ("This is your official invitation to judge the {title}, Garena's own official awards ceremony for Free "
+              "Fire creators. It is not a third-party award."),
+    "code_label": "Your personal code",
+    "button": "Open my ranking",
+    "fallback": ("The button opens your ranking with your code already in. If it does not open, go to the {page} and "
+                 "type your code."),
+    "page": "judges' page",
+    "rules_title": "How it works",
+    "rules": [
+        "In each of the six awards, rank all five nominees from 1st to 5th.",
+        "1st is worth 5 points, 2nd 4, 3rd 3, 4th 2 and 5th 1.",
+        "Your ranking counts once all six awards are fully ranked.",
+    ],
+    "private_title": "Keep it to yourself",
+}
+
+
+def _judge_until(closes_at):
+    with_date, without_date = JUDGE_UNTIL
+    return with_date.format(date=_date(closes_at, "en")) if closes_at else without_date
+
+
+def judge_message_for(judge, code, link, closes_at, edition_title):
+    """The copyable invitation (WhatsApp) for `judge` with their `code` and personal `link`, in English."""
+    return JUDGE_TEMPLATE.format(name=judge.name, title=event_name(edition_title), link=link, code=code,
+                                 private=JUDGE_PRIVATE, until=_judge_until(closes_at))
+
+
+def judge_code_email(judge, code, link, closes_at, edition_title):
+    """(subject, html, "en") of the email inviting `judge`, in the creators' code-email layout (_code_email_rows)."""
+    title = event_name(edition_title)
+    rows = _code_email_rows(JUDGE_TEXT, title=title, name=judge.name, code=code, link=link,
+                            rules=JUDGE_TEXT["rules"] + [_judge_until(closes_at)], private=JUDGE_PRIVATE,
+                            button=JUDGE_TEXT["button"], hosted=JUDGE_HOSTED)
+    return JUDGE_SUBJECT.format(title=title), _shell(rows, "en", JUDGE_TEXT["preheader"].format(title=title)), "en"

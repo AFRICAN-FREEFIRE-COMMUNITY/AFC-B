@@ -5102,6 +5102,225 @@
         ],
         "reason": "the creator is known by a personal code and then a signed cookie, never by the session or an id in the address; a signed-in player without a code is a stranger here. The slug is the KOL edition's, carried in every creator's own link, so a round existing is not a secret: the ballot is"
       }
+    },
+    {
+      "name": "B cannot read or set up the KOL judges' round (polls/admin/kol-judging/<slug>/, inbox #671). AFC poll admins and KOL admins only",
+      "route": "polls/admin/kol-judging/<slug:edition_slug>/",
+      "attempt": {
+        "as": "b",
+        "method": "GET",
+        "path": "/polls/admin/kol-judging/kol-awards-2026/",
+        "expect": [
+          401,
+          403
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the KOL admin gate (an AFC poll admin or a kol_admin, #641; the judges' tab reuses it, #671) answers 403 before the edition, award or judge is looked up, so a real and a missing id answer the same; a kol_admin on an edition with no creators' round gets the same 404 as a missing edition"
+      }
+    },
+    {
+      "name": "B cannot set the KOL judges' nominees of an award (polls/admin/kol-judging/<slug>/nominees/<id>/, inbox #671). AFC poll admins and KOL admins only",
+      "route": "polls/admin/kol-judging/<slug:edition_slug>/nominees/<int:question_id>/",
+      "attempt": {
+        "as": "b",
+        "method": "PUT",
+        "path": "/polls/admin/kol-judging/kol-awards-2026/nominees/1/",
+        "expect": [
+          401,
+          403
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the KOL admin gate (an AFC poll admin or a kol_admin, #641; the judges' tab reuses it, #671) answers 403 before the edition, award or judge is looked up, so a real and a missing id answer the same; a kol_admin on an edition with no creators' round gets the same 404 as a missing edition"
+      }
+    },
+    {
+      "name": "B cannot add a KOL nominee by TikTok handle (polls/admin/kol-judging/<slug>/candidates/, inbox #671). AFC poll admins and KOL admins only",
+      "route": "polls/admin/kol-judging/<slug:edition_slug>/candidates/",
+      "attempt": {
+        "as": "b",
+        "method": "POST",
+        "path": "/polls/admin/kol-judging/kol-awards-2026/candidates/",
+        "expect": [
+          401,
+          403
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the KOL admin gate (an AFC poll admin or a kol_admin, #641; the judges' tab reuses it, #671) answers 403 before the edition, award or judge is looked up, so a real and a missing id answer the same; a kol_admin on an edition with no creators' round gets the same 404 as a missing edition"
+      }
+    },
+    {
+      "name": "B cannot add a KOL judge (polls/admin/kol-judging/<slug>/judges/, inbox #671). AFC poll admins and KOL admins only",
+      "route": "polls/admin/kol-judging/<slug:edition_slug>/judges/",
+      "attempt": {
+        "as": "b",
+        "method": "POST",
+        "path": "/polls/admin/kol-judging/kol-awards-2026/judges/",
+        "expect": [
+          401,
+          403
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the KOL admin gate (an AFC poll admin or a kol_admin, #641; the judges' tab reuses it, #671) answers 403 before the edition, award or judge is looked up, so a real and a missing id answer the same; a kol_admin on an edition with no creators' round gets the same 404 as a missing edition"
+      }
+    },
+    {
+      "name": "B cannot change or switch off a KOL judge (polls/admin/kol-judging/<slug>/judges/<id>/, inbox #671). AFC poll admins and KOL admins only",
+      "route": "polls/admin/kol-judging/<slug:edition_slug>/judges/<int:judge_id>/",
+      "attempt": {
+        "as": "b",
+        "method": "PATCH",
+        "path": "/polls/admin/kol-judging/kol-awards-2026/judges/1/",
+        "expect": [
+          401,
+          403
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the KOL admin gate (an AFC poll admin or a kol_admin, #641; the judges' tab reuses it, #671) answers 403 before the edition, award or judge is looked up, so a real and a missing id answer the same; a kol_admin on an edition with no creators' round gets the same 404 as a missing edition"
+      }
+    },
+    {
+      "name": "B cannot read or make a KOL judge's code (polls/admin/kol-judging/<slug>/judges/<id>/code/, inbox #671). AFC poll admins and KOL admins only",
+      "route": "polls/admin/kol-judging/<slug:edition_slug>/judges/<int:judge_id>/code/",
+      "attempt": {
+        "as": "b",
+        "method": "GET",
+        "path": "/polls/admin/kol-judging/kol-awards-2026/judges/1/code/",
+        "expect": [
+          401,
+          403
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the KOL admin gate (an AFC poll admin or a kol_admin, #641; the judges' tab reuses it, #671) answers 403 before the edition, award or judge is looked up, so a real and a missing id answer the same; a kol_admin on an edition with no creators' round gets the same 404 as a missing edition"
+      }
+    },
+    {
+      "name": "B cannot email the KOL judges their invitations (polls/admin/kol-judging/<slug>/emails/, inbox #671). AFC poll admins and KOL admins only",
+      "route": "polls/admin/kol-judging/<slug:edition_slug>/emails/",
+      "attempt": {
+        "as": "b",
+        "method": "POST",
+        "path": "/polls/admin/kol-judging/kol-awards-2026/emails/",
+        "expect": [
+          401,
+          403
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the KOL admin gate (an AFC poll admin or a kol_admin, #641; the judges' tab reuses it, #671) answers 403 before the edition, award or judge is looked up, so a real and a missing id answer the same; a kol_admin on an edition with no creators' round gets the same 404 as a missing edition"
+      }
+    },
+    {
+      "name": "B cannot download the KOL judges' results and rankings (polls/admin/kol-judging/<slug>/results.csv, inbox #671). AFC poll admins and KOL admins only",
+      "route": "polls/admin/kol-judging/<slug:edition_slug>/results.csv",
+      "attempt": {
+        "as": "b",
+        "method": "GET",
+        "path": "/polls/admin/kol-judging/kol-awards-2026/results.csv",
+        "expect": [
+          401,
+          403
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the KOL admin gate (an AFC poll admin or a kol_admin, #641; the judges' tab reuses it, #671) answers 403 before the edition, award or judge is looked up, so a real and a missing id answer the same; a kol_admin on an edition with no creators' round gets the same 404 as a missing edition"
+      }
+    },
+    {
+      "name": "B without a code cannot open a KOL judge's ranking at the code door (polls/kol-judging/<slug>/door/, inbox #671)",
+      "route": "polls/kol-judging/<slug:edition_slug>/door/",
+      "attempt": {
+        "as": "b",
+        "method": "POST",
+        "path": "/polls/kol-judging/kol-awards-2026/door/",
+        "expect": [
+          400,
+          404
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the judge is known by a personal code and then a signed cookie (kol_judge, its own salt), never by the session or an id in the address; a signed-in player without a code is a stranger here. The slug is the KOL edition's, carried in every judge's own link, so a judging round existing is not a secret: the ranking is"
+      }
+    },
+    {
+      "name": "B without the judge cookie cannot read or save a KOL judge's ranking (polls/kol-judging/<slug>/ballot/, inbox #671)",
+      "route": "polls/kol-judging/<slug:edition_slug>/ballot/",
+      "attempt": {
+        "as": "b",
+        "method": "GET",
+        "path": "/polls/kol-judging/kol-awards-2026/ballot/",
+        "expect": [
+          401,
+          404
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the judge is known by a personal code and then a signed cookie (kol_judge, its own salt), never by the session or an id in the address; a signed-in player without a code is a stranger here. The slug is the KOL edition's, carried in every judge's own link, so a judging round existing is not a secret: the ranking is"
+      }
+    },
+    {
+      "name": "Signing out of a KOL judge's ranking only clears the caller's own cookie (polls/kol-judging/<slug>/signout/, inbox #671): public by design, it reads and changes no record",
+      "route": "polls/kol-judging/<slug:edition_slug>/signout/",
+      "attempt": {
+        "as": "b",
+        "method": "POST",
+        "path": "/polls/kol-judging/kol-awards-2026/signout/",
+        "expect": [
+          200
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the judge is known by a personal code and then a signed cookie (kol_judge, its own salt), never by the session or an id in the address; a signed-in player without a code is a stranger here. The slug is the KOL edition's, carried in every judge's own link, so a judging round existing is not a secret: the ranking is"
+      }
     }
   ]
 }

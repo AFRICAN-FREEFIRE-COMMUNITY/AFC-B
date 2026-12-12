@@ -183,9 +183,22 @@ def normalize_code(raw):
     return text
 
 
-def _code_hash(normalized):
+def _code_hash(normalized, domain="kolcode"):
+    """HMAC(SECRET_KEY, "<domain>:<code>"). The creators' codes hash under "kolcode", the judges' (#671, kol_judging)
+    under "koljudge", so the same eight characters can never open both doors."""
     key = (settings.SECRET_KEY or "").encode("utf-8")
-    return hmac.new(key, f"kolcode:{normalized}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(key, f"{domain}:{normalized}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def fresh_code_body(model, domain):
+    """(body, digest): eight new characters whose hash under `domain` no row of `model` holds yet. One code maker
+    for the creators' codes (new_code: KolVoterCode, "kolcode") and the judges' (kol_judging.new_judge_code:
+    KolJudgeCode, "koljudge")."""
+    while True:
+        body = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
+        digest = _code_hash(body, domain)
+        if not model.objects.filter(code_hash=digest).exists():
+            return body, digest
 
 
 # THE SEALED COPY (#640, owner 26 Nov 2026: "Should be able to copy codes from the site"). The hash above is what the
@@ -238,11 +251,7 @@ def new_code(creator, edition=None):
         edition_id = creator.edition_id
     else:
         edition_id = edition.pk
-    while True:
-        body = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
-        digest = _code_hash(body)
-        if not KolVoterCode.objects.filter(code_hash=digest).exists():
-            break
+    body, digest = fresh_code_body(KolVoterCode, "kolcode")
     KolVoterCode.objects.create(creator=creator, edition_id=edition_id, spare=creator is None, code_hash=digest,
                                 code_sealed=_seal(body))
     return format_code(body)
@@ -308,23 +317,37 @@ def _cookie_seconds(round_, now):
     return 24 * 3600
 
 
-def _set_cookie(response, round_, code):
+def sign_cookie(response, *, name, path, salt, code_id, seconds):
+    """Set the signed {"c": code_id} cookie `name` on `response`: http-only, Secure outside DEBUG, SameSite=Lax,
+    scoped to `path`. One cookie rule for the creators' ballot (_set_cookie) and the judges' (kol_judging), each with
+    its own name, path and salt so neither cookie can be replayed at the other door."""
     response.set_cookie(
-        COOKIE_NAME, signing.dumps({"c": code.code_id}, salt=COOKIE_SALT),
-        max_age=_cookie_seconds(round_, timezone.now()), path=COOKIE_PATH,
+        name, signing.dumps({"c": code_id}, salt=salt), max_age=seconds, path=path,
         httponly=True, secure=not settings.DEBUG, samesite="Lax",
     )
     return response
+
+
+def read_cookie_code_id(request, *, name, salt):
+    """The code id a cookie signed by sign_cookie holds, or None (missing, tampered, another salt, too old)."""
+    raw = request.COOKIES.get(name) or ""
+    try:
+        return int(signing.loads(raw, salt=salt, max_age=COOKIE_MAX_SECONDS)["c"])
+    except Exception:
+        return None
+
+
+def _set_cookie(response, round_, code):
+    return sign_cookie(response, name=COOKIE_NAME, path=COOKIE_PATH, salt=COOKIE_SALT, code_id=code.code_id,
+                       seconds=_cookie_seconds(round_, timezone.now()))
 
 
 def code_from_cookie(request, round_):
     """(KolVoterCode or None, refusal code). "" when the cookie opens a live code of an active creator of this
     round; "kol_code_replaced" when it names a code that a newer one revoked (the page says so); else
     "kol_code_needed"."""
-    raw = request.COOKIES.get(COOKIE_NAME) or ""
-    try:
-        code_id = int(signing.loads(raw, salt=COOKIE_SALT, max_age=COOKIE_MAX_SECONDS)["c"])
-    except Exception:
+    code_id = read_cookie_code_id(request, name=COOKIE_NAME, salt=COOKIE_SALT)
+    if code_id is None:
         return None, "kol_code_needed"
     code = KolVoterCode.objects.select_related("creator").filter(pk=code_id).first()
     if code is None:
@@ -1409,7 +1432,9 @@ def admin_code(request, edition_slug, code_id):
 
 @api_view(["PATCH"])
 def admin_creator(request, edition_slug, creator_id):
-    """PATCH {active: bool}, {merge_into: creator_id}, {email?, whatsapp?} or {ballot_counts: bool}.
+    """PATCH {active: bool}, {merge_into: creator_id}, {name}, {email?, whatsapp?} or {ballot_counts: bool}.
+
+    name (#671): the creator's display name as an admin types it (_rename); 400 kol_bad_name when empty.
 
     ballot_counts (#657, owner 27 Nov 2026: "do a separate switch for that"): whether this creator's own saved ballot
     counts. Off leaves their ballot saved but out of the tally, "Have nominated" and Garena's live page; it does not
@@ -1434,6 +1459,8 @@ def admin_creator(request, edition_slug, creator_id):
     data = request.data if isinstance(request.data, dict) else {}
     if "merge_into" in data:
         return _merge(edition, creator, data.get("merge_into"))
+    if "name" in data:
+        return _rename(creator, data.get("name"))
     if "email" in data or "whatsapp" in data:
         return _admin_contact(creator, data)
     if "ballot_counts" in data:
@@ -1477,6 +1504,19 @@ def _merge(edition, source, raw_target):
         ensure_round(edition)              # both have an option in every award before picks move
     merge_write_in(source, target)
     return Response({"message": "Merged", "active": False, "merged_into": target.pk}, status=status.HTTP_200_OK)
+
+
+def _rename(creator, raw):
+    """admin_creator's name branch (#671 design call 8: a nominee's name must match Garena's nominee posts). Every page
+    reads the name live off the creator; the option labels follow so the poll engine's own rows agree (their slugs
+    stay: a slug is a bookmark). 400 kol_bad_name when nothing is left after cleaning."""
+    name = _clean_name(raw, "")
+    if not name:
+        return _refuse("Type a name.", "kol_bad_name")
+    KolCreator.objects.filter(pk=creator.pk).update(name=name)
+    PollOption.objects.filter(Q(kol_creator_link__creator=creator) | Q(kol_nominee_link__creator=creator)).update(
+        label=name)
+    return Response({"message": "Saved", "name": name}, status=status.HTTP_200_OK)
 
 
 def _admin_contact(creator, data):
