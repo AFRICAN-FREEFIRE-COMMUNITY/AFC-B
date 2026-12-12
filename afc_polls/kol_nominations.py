@@ -183,9 +183,22 @@ def normalize_code(raw):
     return text
 
 
-def _code_hash(normalized):
+def _code_hash(normalized, domain="kolcode"):
+    """HMAC(SECRET_KEY, "<domain>:<code>"). The creators' codes hash under "kolcode", the judges' (#671, kol_judging)
+    under "koljudge", so the same eight characters can never open both doors."""
     key = (settings.SECRET_KEY or "").encode("utf-8")
-    return hmac.new(key, f"kolcode:{normalized}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(key, f"{domain}:{normalized}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def fresh_code_body(model, domain):
+    """(body, digest): eight new characters whose hash under `domain` no row of `model` holds yet. One code maker
+    for the creators' codes (new_code: KolVoterCode, "kolcode") and the judges' (kol_judging.new_judge_code:
+    KolJudgeCode, "koljudge")."""
+    while True:
+        body = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
+        digest = _code_hash(body, domain)
+        if not model.objects.filter(code_hash=digest).exists():
+            return body, digest
 
 
 # THE SEALED COPY (#640, owner 26 Nov 2026: "Should be able to copy codes from the site"). The hash above is what the
@@ -238,11 +251,7 @@ def new_code(creator, edition=None):
         edition_id = creator.edition_id
     else:
         edition_id = edition.pk
-    while True:
-        body = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
-        digest = _code_hash(body)
-        if not KolVoterCode.objects.filter(code_hash=digest).exists():
-            break
+    body, digest = fresh_code_body(KolVoterCode, "kolcode")
     KolVoterCode.objects.create(creator=creator, edition_id=edition_id, spare=creator is None, code_hash=digest,
                                 code_sealed=_seal(body))
     return format_code(body)
@@ -308,23 +317,37 @@ def _cookie_seconds(round_, now):
     return 24 * 3600
 
 
-def _set_cookie(response, round_, code):
+def sign_cookie(response, *, name, path, salt, code_id, seconds):
+    """Set the signed {"c": code_id} cookie `name` on `response`: http-only, Secure outside DEBUG, SameSite=Lax,
+    scoped to `path`. One cookie rule for the creators' ballot (_set_cookie) and the judges' (kol_judging), each with
+    its own name, path and salt so neither cookie can be replayed at the other door."""
     response.set_cookie(
-        COOKIE_NAME, signing.dumps({"c": code.code_id}, salt=COOKIE_SALT),
-        max_age=_cookie_seconds(round_, timezone.now()), path=COOKIE_PATH,
+        name, signing.dumps({"c": code_id}, salt=salt), max_age=seconds, path=path,
         httponly=True, secure=not settings.DEBUG, samesite="Lax",
     )
     return response
+
+
+def read_cookie_code_id(request, *, name, salt):
+    """The code id a cookie signed by sign_cookie holds, or None (missing, tampered, another salt, too old)."""
+    raw = request.COOKIES.get(name) or ""
+    try:
+        return int(signing.loads(raw, salt=salt, max_age=COOKIE_MAX_SECONDS)["c"])
+    except Exception:
+        return None
+
+
+def _set_cookie(response, round_, code):
+    return sign_cookie(response, name=COOKIE_NAME, path=COOKIE_PATH, salt=COOKIE_SALT, code_id=code.code_id,
+                       seconds=_cookie_seconds(round_, timezone.now()))
 
 
 def code_from_cookie(request, round_):
     """(KolVoterCode or None, refusal code). "" when the cookie opens a live code of an active creator of this
     round; "kol_code_replaced" when it names a code that a newer one revoked (the page says so); else
     "kol_code_needed"."""
-    raw = request.COOKIES.get(COOKIE_NAME) or ""
-    try:
-        code_id = int(signing.loads(raw, salt=COOKIE_SALT, max_age=COOKIE_MAX_SECONDS)["c"])
-    except Exception:
+    code_id = read_cookie_code_id(request, name=COOKIE_NAME, salt=COOKIE_SALT)
+    if code_id is None:
         return None, "kol_code_needed"
     code = KolVoterCode.objects.select_related("creator").filter(pk=code_id).first()
     if code is None:

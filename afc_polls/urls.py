@@ -8,7 +8,7 @@ each endpoint.
 """
 from django.urls import path
 
-from . import kol_metrics, kol_nominations, views, views_hof, whatsapp_votes
+from . import kol_judging, kol_metrics, kol_nominations, views, views_hof, whatsapp_votes
 
 urlpatterns = [
     # ── admin (declared first: literal prefix before the <slug:slug> patterns) ──
@@ -90,6 +90,12 @@ urlpatterns = [
          name="polls_kol_email_me"),                                                                  # POST (#648)
     path("kol-nominations/<slug:edition_slug>/search/", kol_metrics.search_log,
          name="polls_kol_search"),                                                                    # POST (#653)
+    # The KOL judges' ranking (inbox #671): a personal code, then a cookie. See kol_judging.py.
+    path("kol-judging/<slug:edition_slug>/door/", kol_judging.door, name="polls_kol_judging_door"),        # POST
+    path("kol-judging/<slug:edition_slug>/ballot/", kol_judging.ballot,
+         name="polls_kol_judging_ballot"),                                                            # GET, PUT
+    path("kol-judging/<slug:edition_slug>/signout/", kol_judging.signout,
+         name="polls_kol_judging_signout"),                                                           # POST
 
     # ── public ──
     path("", views.list_polls, name="polls_list"),                                           # GET
