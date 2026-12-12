@@ -100,9 +100,15 @@ SMALL_CELL_FLOOR = 5
 # below could find it, an admin could open it in the poll builder and publish it, and then anybody signed in could
 # vote in it through submit_response with no code. So every lookup in this file starts from _ordinary_polls(),
 # never from Poll.objects (one answer at every door, owner rule R45); kol_nominations reads its poll by the round.
+# Every table that owns a poll behind a KOL code door: the creators' nomination round (kol_round, #634) and the judges'
+# ranking (kol_judging, #671: the same hole was found in the Chrome walk on 12 Dec 2026). A new kind of code-door round
+# is added HERE or tests_kol_judging.KolCodeDoorPollsCatcherTests fails (owner rule R28: seen twice, now a check).
+KOL_POLL_LINKS = ("kol_round", "kol_judging")
+
+
 def _ordinary_polls():
-    """Every poll except a KOL nomination round's."""
-    return Poll.objects.filter(kol_round__isnull=True)
+    """Every poll except one a KOL code-door round owns (KOL_POLL_LINKS)."""
+    return Poll.objects.filter(**{f"{link}__isnull": True for link in KOL_POLL_LINKS})
 
 
 # ── auth helpers ──────────────────────────────────────────────────────────────────────────────

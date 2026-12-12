@@ -799,3 +799,75 @@ class KolJudgeInvitationTests(TestCase):
         self.assertEqual(row.status, KolEmail.SENT)
         [mail] = outbox.drain()
         self.assertIn("/nominate#", mail["body"])
+
+
+# ── Found in the Chrome walk, 12 Dec 2026: the judges' poll was listed in /a/polls (the creators' poll had the same
+# hole on 26 Nov). A published judging poll would take votes through the ordinary submit door with no code. ──
+
+from .tests import token_for
+
+
+class KolJudgingPollIsSealedTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.edition = kol_edition()
+        self.round = open_judging(self.edition, five_creators(self.edition))
+        self.poll = self.round.poll
+        self.admin = client_for(make_user("koljudgeseal", role="admin"))
+
+    def test_not_in_admin_poll_list(self):
+        answer = self.admin.get("/polls/admin/polls/?limit=100")
+        self.assertEqual(answer.status_code, 200)
+        self.assertNotIn(self.poll.slug, [row["slug"] for row in answer.json()["results"]])
+
+    def test_poll_builder_cannot_reach_it(self):
+        base = f"/polls/admin/polls/{self.poll.slug}/"
+        self.assertEqual(self.admin.get(base).status_code, 404)
+        self.assertEqual(self.admin.patch(base, {"visibility": "public"}, format="json").status_code, 404)
+        self.assertEqual(self.admin.put(f"{base}questions/", {"questions": []}, format="json").status_code, 404)
+        self.assertEqual(self.admin.delete(base).status_code, 404)
+        self.poll.refresh_from_db()
+        self.assertEqual(self.poll.visibility, Poll.DRAFT)
+        self.assertEqual(self.poll.questions.count(), 6)
+
+    def test_published_by_hand_it_still_takes_no_ordinary_vote(self):
+        Poll.objects.filter(pk=self.poll.pk).update(visibility=Poll.PUBLIC, opens_at=timezone.now() - timedelta(hours=1))
+        question = self.poll.questions.order_by("order").first()
+        option = question.options.first()
+        answer = APIClient().post(
+            f"/polls/{self.poll.slug}/responses/",
+            {"answers": [{"question_id": question.question_id, "option_ids": [option.option_id]}]},
+            format="json", **token_for(make_user("koljudgesealvoter")),
+        )
+        self.assertEqual(answer.status_code, 404)
+        self.assertFalse(PollResponse.objects.filter(poll=self.poll).exists())
+
+
+class KolCodeDoorPollsCatcherTests(TestCase):
+    """THE CATCHER (owner rule R28: a fault seen twice gets a check). Every table that owns a poll behind a code door
+    (a one to one from a Kol* model to Poll) must be named in views.KOL_POLL_LINKS, which _ordinary_polls() excludes,
+    so a third kind of KOL round cannot be added and forgotten. Read off the models (R47), never by regex."""
+
+    def test_every_kol_poll_owner_is_sealed(self):
+        from django.db.models import OneToOneRel
+
+        from .views import KOL_POLL_LINKS
+
+        owners = {
+            rel.get_accessor_name()
+            for rel in Poll._meta.related_objects
+            if isinstance(rel, OneToOneRel) and rel.related_model.__name__.startswith("Kol")
+        }
+        self.assertEqual(owners, set(KOL_POLL_LINKS))
+
+    def test_ordinary_polls_exclude_each(self):
+        from .kol_nominations import ensure_round
+        from .views import _ordinary_polls
+
+        edition = kol_edition()
+        creators = five_creators(edition)
+        sealed = {ensure_round(edition).poll.pk, open_judging(edition, creators).poll.pk}
+        plain = Poll.objects.create(slug="plain-judging-check", title="Plain")
+        ids = set(_ordinary_polls().values_list("pk", flat=True))
+        self.assertFalse(sealed & ids)
+        self.assertIn(plain.pk, ids)
