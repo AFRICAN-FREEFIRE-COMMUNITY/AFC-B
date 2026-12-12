@@ -4965,6 +4965,26 @@
       }
     },
     {
+      "name": "B cannot set or remove a KOL creator's photo (polls/admin/kol-nominations/<slug>/creators/<id>/photo/, inbox #671). AFC poll admins and KOL admins only",
+      "route": "polls/admin/kol-nominations/<slug:edition_slug>/creators/<int:creator_id>/photo/",
+      "attempt": {
+        "as": "b",
+        "method": "DELETE",
+        "path": "/polls/admin/kol-nominations/kol-awards-2026/creators/1/photo/",
+        "expect": [
+          401,
+          403
+        ]
+      },
+      "r88": {
+        "skip": [
+          "existence",
+          "neighbours"
+        ],
+        "reason": "the KOL admin gate (an AFC poll admin or a kol_admin, #641) answers 403 before the edition or creator is looked up, so a real and a missing id answer the same; a kol_admin on an edition with no round gets the same 404 as a missing edition"
+      }
+    },
+    {
       "name": "B without a code cannot open a KOL nomination ballot at the code door (polls/kol-nominations/<slug>/door/, inbox #634)",
       "route": "polls/kol-nominations/<slug:edition_slug>/door/",
       "attempt": {

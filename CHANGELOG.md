@@ -18,6 +18,12 @@ At release time `node ~/.claude/skills/versioning/scripts/release.mjs next` prin
 rename `## Unreleased` to it, merge, then tag the merge commit. A version tag pushed with the wrong
 number is blocked before the push.
 
+## v7.34.0 - 2026-12-13
+
+### Added
+
+- Nominee photos for the KOL judges (#671): one photo per creator, set or removed by an admin at polls/admin/kol-nominations/<edition>/creators/<id>/photo/ (the picture is checked, re-encoded and stored under an opaque name), and shown beside the name on the judges' ballot and the admin Judges tab (new `photo` field on each nominee).
+
 ## v7.33.0 - 2026-12-12
 
 ### Added

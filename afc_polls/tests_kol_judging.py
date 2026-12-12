@@ -871,3 +871,126 @@ class KolCodeDoorPollsCatcherTests(TestCase):
         ids = set(_ordinary_polls().values_list("pk", flat=True))
         self.assertFalse(sealed & ids)
         self.assertIn(plain.pk, ids)
+
+
+# ── Nominee photos (#671 follow-up, owner 12 Dec 2026: "build everything else left"; design call 4 had left them out
+# for time). One picture per CREATOR, owned by kol_nominations (admin_creator_photo), read live by the judge's ballot
+# and the admin tab, so a creator nominated in three awards is uploaded once. ──
+
+import shutil
+import tempfile
+from io import BytesIO
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import override_settings
+
+PHOTO_ROOT = tempfile.mkdtemp(prefix="kol-photos-")
+
+
+def png_upload(name="face.png", size=(64, 64), colour=(30, 160, 90)):
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", size, colour).save(buffer, format="PNG")
+    return SimpleUploadedFile(name, buffer.getvalue(), content_type="image/png")
+
+
+@override_settings(MEDIA_ROOT=PHOTO_ROOT)
+class KolCreatorPhotoTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.edition = kol_edition()
+        self.creators = five_creators(self.edition)
+        self.round = open_judging(self.edition, self.creators)
+        self.admin = client_for(make_user("kolphotoadmin", role="admin"))
+        self.creator = self.creators[0]
+        self.url = f"/polls/admin/kol-nominations/{self.edition.slug}/creators/{self.creator.pk}/photo/"
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        shutil.rmtree(PHOTO_ROOT, ignore_errors=True)
+
+    def upload(self, upload=None, client=None, url=None):
+        return (client or self.admin).post(url or self.url, {"photo": upload or png_upload()}, format="multipart")
+
+    def test_upload_stores_one_reencoded_opaque_picture(self):
+        answer = self.upload(png_upload("../../evil.php.png"))
+        self.assertEqual(answer.status_code, 200, answer.content)
+        self.creator.refresh_from_db()
+        name = self.creator.photo.name
+        self.assertRegex(name, r"^kol/creators/[0-9a-f]{32}\.jpg$")          # opaque, re-encoded as JPEG (R87)
+        self.assertTrue(self.creator.photo.storage.exists(name))
+        body = answer.json()
+        self.assertEqual(body["creator_id"], self.creator.pk)
+        self.assertTrue(body["photo"].startswith("http"))
+        self.assertTrue(body["photo"].endswith(name))
+
+    def test_ballot_and_admin_tab_read_the_photo_live(self):
+        photo = self.upload().json()["photo"]
+        judge = add_judge(self.edition, email="photojudge@example.com")
+        client = APIClient()
+        self.assertEqual(judge_door(client, self.edition, new_judge_code(judge)).status_code, 200)
+        for award in judge_ballot(client, self.edition).json()["awards"]:
+            for nominee in award["nominees"]:
+                expected = photo if nominee["name"] == self.creator.name else ""
+                self.assertEqual(nominee["photo"], expected)
+        tab = self.admin.get(f"/polls/admin/kol-judging/{self.edition.slug}/").json()
+        for award in tab["awards"]:
+            for nominee in award["nominees"]:
+                self.assertEqual(nominee["photo"], photo if nominee["creator_id"] == self.creator.pk else "")
+
+    def test_replace_removes_the_old_file_and_delete_clears(self):
+        self.upload()
+        self.creator.refresh_from_db()
+        first = self.creator.photo.name
+        self.assertEqual(self.upload(png_upload(colour=(200, 40, 40))).status_code, 200)
+        self.creator.refresh_from_db()
+        second = self.creator.photo.name
+        self.assertNotEqual(first, second)
+        self.assertFalse(self.creator.photo.storage.exists(first))
+        gone = self.admin.delete(self.url)
+        self.assertEqual(gone.status_code, 200, gone.content)
+        self.assertEqual(gone.json()["photo"], "")
+        self.creator.refresh_from_db()
+        self.assertFalse(self.creator.photo)
+        self.assertFalse(self.creator.photo.storage.exists(second))
+
+    def test_refusals_carry_codes(self):
+        bad = self.upload(SimpleUploadedFile("face.png", b"<html><script>x</script></html>", content_type="image/png"))
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(bad.json()["code"], "not_an_image")
+        empty = self.admin.post(self.url, {}, format="multipart")
+        self.assertEqual(empty.status_code, 400)
+        self.assertEqual(empty.json()["code"], "kol_photo_required")
+        self.creator.refresh_from_db()
+        self.assertFalse(self.creator.photo)
+
+    def test_only_kol_admins_and_only_this_editions_creators(self):
+        self.assertEqual(self.upload(client=APIClient()).status_code, 401)
+        player = self.upload(client=client_for(make_user("kolphotoplayer")))
+        self.assertEqual(player.status_code, 403)
+        self.assertEqual(player.json()["code"], "kol_admin_only")
+        other = kol_edition(slug="kol-photo-other")
+        stranger = add_creators(other, names=("Elsewhere",))[0]
+        wrong = self.upload(url=f"/polls/admin/kol-nominations/{self.edition.slug}/creators/{stranger.pk}/photo/")
+        self.assertEqual(wrong.status_code, 404)
+        self.assertEqual(wrong.json()["code"], "kol_creator_not_found")
+        self.creator.refresh_from_db()
+        stranger.refresh_from_db()
+        self.assertFalse(self.creator.photo)
+        self.assertFalse(stranger.photo)
+
+    def test_service_is_the_one_writer(self):
+        from .kol_nominations import clear_creator_photo, set_creator_photo
+
+        self.assertEqual(set_creator_photo(self.creator, None), ("", "kol_photo_required"))
+        url, code = set_creator_photo(self.creator, png_upload())
+        self.assertIsNone(code)
+        self.creator.refresh_from_db()
+        self.assertTrue(url.endswith(self.creator.photo.name))
+        name = self.creator.photo.name
+        clear_creator_photo(self.creator)
+        self.creator.refresh_from_db()
+        self.assertFalse(self.creator.photo)
+        self.assertFalse(self.creator.photo.storage.exists(name))

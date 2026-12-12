@@ -51,6 +51,8 @@ urlpatterns = [
          name="polls_admin_kol_code"),                                                        # GET, DELETE (#640)
     path("admin/kol-nominations/<slug:edition_slug>/creators/<int:creator_id>/", kol_nominations.admin_creator,
          name="polls_admin_kol_creator"),                                                      # PATCH
+    path("admin/kol-nominations/<slug:edition_slug>/creators/<int:creator_id>/photo/",
+         kol_nominations.admin_creator_photo, name="polls_admin_kol_creator_photo"),           # POST, DELETE (#671)
     path("admin/kol-nominations/<slug:edition_slug>/emails/", kol_nominations.admin_emails,
          name="polls_admin_kol_emails"),                                                        # POST (#646)
     path("admin/kol-nominations/<slug:edition_slug>/metrics/", kol_metrics.admin_metrics,
