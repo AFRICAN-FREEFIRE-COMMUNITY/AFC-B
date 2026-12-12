@@ -1506,22 +1506,52 @@ def _drop_photo_file(name):
         default_storage.delete(name)
 
 
-@api_view(["POST", "DELETE"])
-def admin_creator_photo(request, edition_slug, creator_id):
-    """POST multipart {photo: image} sets the creator's photo; DELETE removes it. Both answer {creator_id, photo}
-    (photo "" after a delete).
+def set_creator_photo(creator, upload):
+    """Make `upload` the creator's one photo: (public address, None), or ("", refusal code) and nothing changes.
 
     The bytes decide (afc_auth.image_utils.require_image_upload, R70): JPEG / PNG / WEBP / GIF / HEIC only, 10 MB at
     most, decoded, re-encoded to JPEG at 800 px on the long edge, stored under KOL_PHOTO_DIR with an opaque name (R87).
-    A new photo replaces the old one and the old file leaves the disk. 400 kol_photo_required (no file), not_an_image,
-    image_too_large; 404 kol_creator_not_found for a creator of another edition (R88). Auth: the creators' round's own
-    gate (_admin_edition: AFC poll admins and Garena's KOL admins). Consumed by frontend
-    app/(a)/a/polls/_components/KolJudgesAdmin.tsx (kolNominationsAdminApi.setPhoto / removePhoto)."""
+    A new photo replaces the old one and the old file leaves the disk. Codes: kol_photo_required (no file),
+    not_an_image, image_too_large. The ONE writer of KolCreator.photo: admin_creator_photo and a shell load call it."""
     from django.core.files.storage import default_storage
 
-    from afc_auth.image_utils import IMAGE_TOO_LARGE, require_image_upload
+    from afc_auth.image_utils import require_image_upload
 
     from .models import KOL_PHOTO_DIR
+
+    if not upload:
+        return "", "kol_photo_required"
+    cleaned, code = require_image_upload(upload, max_dim=800, force_jpeg=True)
+    if code:
+        return "", code
+    old = creator.photo.name if creator.photo else ""
+    stored = default_storage.save(KOL_PHOTO_DIR + cleaned.name, cleaned)
+    KolCreator.objects.filter(pk=creator.pk).update(photo=stored)
+    # Replace, never accumulate: the old file goes once the new one is safely stored.
+    if old != stored:
+        _drop_photo_file(old)
+    creator.photo.name = stored
+    return creator_photo_url(creator), None
+
+
+def clear_creator_photo(creator):
+    """Remove the creator's photo, file and all."""
+    old = creator.photo.name if creator.photo else ""
+    KolCreator.objects.filter(pk=creator.pk).update(photo="")
+    _drop_photo_file(old)
+    creator.photo.name = ""
+
+
+@api_view(["POST", "DELETE"])
+def admin_creator_photo(request, edition_slug, creator_id):
+    """POST multipart {photo: image} sets the creator's photo (set_creator_photo); DELETE removes it
+    (clear_creator_photo). Both answer {creator_id, photo} (photo "" after a delete).
+
+    400 kol_photo_required (no file), not_an_image, image_too_large; 404 kol_creator_not_found for a creator of another
+    edition (R88). Auth: the creators' round's own gate (_admin_edition: AFC poll admins and Garena's KOL admins).
+    Consumed by frontend app/(a)/a/polls/_components/KolJudgesAdmin.tsx (kolNominationsAdminApi.setPhoto /
+    removePhoto)."""
+    from afc_auth.image_utils import IMAGE_TOO_LARGE
 
     edition, refusal = _admin_edition(request, edition_slug)
     if refusal:
@@ -1529,27 +1559,14 @@ def admin_creator_photo(request, edition_slug, creator_id):
     creator = KolCreator.objects.filter(pk=creator_id, edition=edition).first()
     if creator is None:
         return _refuse("Creator not found", "kol_creator_not_found", status.HTTP_404_NOT_FOUND)
-    old = creator.photo.name if creator.photo else ""
-
     if request.method == "DELETE":
-        KolCreator.objects.filter(pk=creator.pk).update(photo="")
-        _drop_photo_file(old)
+        clear_creator_photo(creator)
         return Response({"creator_id": creator.pk, "photo": ""}, status=status.HTTP_200_OK)
-
-    upload = request.FILES.get("photo")
-    if not upload:
-        return _refuse("Choose a picture", "kol_photo_required")
-    cleaned, code = require_image_upload(upload, max_dim=800, force_jpeg=True)
+    url, code = set_creator_photo(creator, request.FILES.get("photo"))
     if code:
-        message = "That picture is larger than 10 MB" if code == IMAGE_TOO_LARGE else "That file is not a picture"
-        return _refuse(message, code)
-    stored = default_storage.save(KOL_PHOTO_DIR + cleaned.name, cleaned)
-    KolCreator.objects.filter(pk=creator.pk).update(photo=stored)
-    # Replace, never accumulate: the old file goes once the new one is safely stored.
-    if old != stored:
-        _drop_photo_file(old)
-    creator.photo.name = stored
-    return Response({"creator_id": creator.pk, "photo": creator_photo_url(creator)}, status=status.HTTP_200_OK)
+        messages = {"kol_photo_required": "Choose a picture", IMAGE_TOO_LARGE: "That picture is larger than 10 MB"}
+        return _refuse(messages.get(code, "That file is not a picture"), code)
+    return Response({"creator_id": creator.pk, "photo": url}, status=status.HTTP_200_OK)
 
 
 def _merge(edition, source, raw_target):

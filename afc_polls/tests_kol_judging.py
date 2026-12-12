@@ -980,3 +980,17 @@ class KolCreatorPhotoTests(TestCase):
         stranger.refresh_from_db()
         self.assertFalse(self.creator.photo)
         self.assertFalse(stranger.photo)
+
+    def test_service_is_the_one_writer(self):
+        from .kol_nominations import clear_creator_photo, set_creator_photo
+
+        self.assertEqual(set_creator_photo(self.creator, None), ("", "kol_photo_required"))
+        url, code = set_creator_photo(self.creator, png_upload())
+        self.assertIsNone(code)
+        self.creator.refresh_from_db()
+        self.assertTrue(url.endswith(self.creator.photo.name))
+        name = self.creator.photo.name
+        clear_creator_photo(self.creator)
+        self.creator.refresh_from_db()
+        self.assertFalse(self.creator.photo)
+        self.assertFalse(self.creator.photo.storage.exists(name))
