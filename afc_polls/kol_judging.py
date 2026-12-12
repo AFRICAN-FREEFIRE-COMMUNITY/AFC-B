@@ -473,3 +473,397 @@ def _save(request, round_, code):
         return _refuse("That ranking is not on this ballot. Reload the page and try again.", "kol_judging_bad_ranks")
     KolJudgeCode.objects.filter(pk=code.pk).update(last_used_at=timezone.now())
     return Response(ballot_payload(round_, code.judge), status=status.HTTP_200_OK)
+
+
+# RESULTS (design 6.3). Read at the moment of asking, never stored: a judge switched off, or a ranking left half
+# done, simply does not count, and no flag can drift from the rankings.
+def counted_judge_keys(round_):
+    """The respondent keys of the rankings that COUNT: an active judge of this edition whose saved ranking has every
+    nominee placed in every award (design call 2)."""
+    total = round_.poll.questions.count()
+    if not total:
+        return set()
+    from .models import KolJudge
+
+    keys = {judge_key(round_, judge) for judge in KolJudge.objects.filter(edition_id=round_.edition_id, active=True)}
+    stored = _ranks_by_key(round_, keys)
+    return {key for key, awards in stored.items() if _awards_done(awards) == total}
+
+
+def results(round_):
+    """[{question_id, name, key, nominees: [...]}] one per award in order. Each nominee: {nominee_id, creator_id,
+    name, handle, points, firsts, average_place, panel_score, place}, sorted by points, then firsts, then name.
+
+    points: POINTS[place - 1] summed over the counted rankings. panel_score: points / (5 x counted judges) x PANEL_SHARE
+    (a nominee every counted judge put first scores the whole 30), 0 with no counted judge. average_place: None with no
+    counted judge. place: by points only, so equal points share a place (design: ties shown as ties, no tie-break
+    invented; Garena's rule sends a tie to the panel, then the numbers). Read by the admin tab and the CSV only."""
+    counted = counted_judge_keys(round_)
+    stored = _ranks_by_key(round_, counted)
+    judges = len(counted)
+    best = POINTS[0] * judges
+    out = []
+    for question in round_.poll.questions.order_by("order"):
+        rows = []
+        for nominee in KolNominee.objects.filter(round=round_, question=question).select_related("creator"):
+            places = [stored[key][question.question_id].index(nominee.nominee_id) + 1 for key in counted]
+            points = sum(POINTS[place - 1] for place in places)
+            rows.append({
+                "nominee_id": nominee.nominee_id, "creator_id": nominee.creator_id, "name": nominee.creator.name,
+                "handle": nominee.creator.tiktok_handle, "points": points, "firsts": places.count(1),
+                "average_place": round(sum(places) / judges, 2) if judges else None,
+                "panel_score": round(points / best * PANEL_SHARE, 2) if best else 0,
+            })
+        rows.sort(key=lambda row: (-row["points"], -row["firsts"], row["name"].lower()))
+        for index, row in enumerate(rows):
+            row["place"] = rows[index - 1]["place"] if index and row["points"] == rows[index - 1]["points"] else index + 1
+        out.append({"question_id": question.question_id, "name": question.prompt, "key": award_key(question),
+                    "nominees": rows})
+    return out
+
+
+# ADMIN (AFC poll admins, and Garena's KOL staff on an edition that has a creators' round: the creators' round's own
+# gate, kol_nominations._admin_edition / permissions.can_run_kol_round). Consumed by frontend
+# app/(a)/a/polls/_components/KolJudgesAdmin.tsx through lib/kolJudging.ts.
+#   GET   polls/admin/kol-judging/<edition_slug>/                            the round, nominees, judges, results
+#   POST  polls/admin/kol-judging/<edition_slug>/                            {opens_at?, closes_at?}: set judging up
+#   PUT   polls/admin/kol-judging/<edition_slug>/nominees/<question_id>/     {creator_ids}: one award's five nominees
+#   POST  polls/admin/kol-judging/<edition_slug>/candidates/                 {handle, name?}: a nominee not yet a creator
+#   POST  polls/admin/kol-judging/<edition_slug>/judges/                     {name, email?, whatsapp?}: add a judge
+#   PATCH polls/admin/kol-judging/<edition_slug>/judges/<judge_id>/          {name?, email?, whatsapp?, active?}
+#   GET / POST polls/admin/kol-judging/<edition_slug>/judges/<judge_id>/code/   copy the live code / make a new one
+#   POST  polls/admin/kol-judging/<edition_slug>/emails/                     {judge_ids}: email the invitations
+#   GET   polls/admin/kol-judging/<edition_slug>/results.csv                 the points and every ranking (Garena's file)
+# Admins see every judge's ranking (design call 5); a judge never does.
+JUDGE_NAME_MAX = 120
+
+
+def judge_link(edition, code):
+    """A judge's personal link: the code after "#" so it never reaches a server log (as the creators' ballot_link)."""
+    return f"{kol_nominations._frontend_origin()}/awards/{edition.slug}/judge#{code}"
+
+
+def _admin_payload(edition):
+    from .kol_emails import last_judge_emails
+    from .models import KolJudge
+
+    round_ = KolJudgingRound.objects.select_related("poll", "edition").filter(edition=edition).first()
+    judges = list(KolJudge.objects.filter(edition=edition))
+    live_codes = dict(KolJudgeCode.objects.filter(judge__edition=edition, revoked_at__isnull=True)
+                      .values_list("judge_id", "code_id"))
+    last_used = {}
+    for judge_id, at in (KolJudgeCode.objects.filter(judge__edition=edition).exclude(last_used_at=None)
+                         .values_list("judge_id", "last_used_at")):
+        last_used[judge_id] = max(at, last_used.get(judge_id, at))
+    emails = last_judge_emails([judge.pk for judge in judges])
+    stored, counted, awards = {}, set(), []
+    if round_ is not None:
+        stored = _ranks_by_key(round_, [judge_key(round_, judge) for judge in judges])
+        counted = counted_judge_keys(round_)
+        nominees = {}
+        for nominee in KolNominee.objects.filter(round=round_).select_related("creator").order_by("order"):
+            nominees.setdefault(nominee.question_id, []).append(nominee)
+        awards = [
+            {"question_id": question.question_id, "name": question.prompt, "key": award_key(question),
+             "nominees": [{"nominee_id": n.nominee_id, "creator_id": n.creator_id, "name": n.creator.name,
+                           "handle": n.creator.tiktok_handle} for n in nominees.get(question.question_id, [])]}
+            for question in round_.poll.questions.order_by("order")
+        ]
+
+    def judge_row(judge):
+        key = judge_key(round_, judge) if round_ is not None else ""
+        ranks = stored.get(key, {})
+        return {
+            "judge_id": judge.pk, "name": judge.name, "email": judge.email, "whatsapp": judge.whatsapp,
+            "active": judge.active, "code_id": live_codes.get(judge.pk), "last_used_at": last_used.get(judge.pk),
+            "awards_done": _awards_done(ranks), "counts": key in counted,
+            "ranks": {str(question_id): ids for question_id, ids in ranks.items()},
+            "last_email": emails.get(judge.pk),
+        }
+
+    return {
+        "edition": {"slug": edition.slug, "title": edition.title, "hidden": edition.hidden},
+        "round": None if round_ is None else {
+            "state": round_.state(), "opens_at": round_.opens_at, "closes_at": round_.closes_at,
+            "failed_attempts": round_.failed_attempts,
+        },
+        "awards": awards,
+        "judges": [judge_row(judge) for judge in judges],
+        "results": results(round_) if round_ is not None else [],
+        "counted": len(counted),
+        "points": list(POINTS),
+        "panel_share": PANEL_SHARE,
+    }
+
+
+def _admin(request, edition_slug):
+    """(edition, refusal): the creators' round's own admin gate, never a second one."""
+    return kol_nominations._admin_edition(request, edition_slug)
+
+
+@api_view(["GET", "POST"])
+def admin_round(request, edition_slug):
+    """GET the judges' round, its nominees, the judges (progress, code, last email, their ranking) and the results.
+    POST {opens_at?, closes_at?} sets judging up (idempotent, ensure_judging_round) and writes the dates given; 400
+    kol_bad_dates (unreadable, or a close not after the open), kol_judging_nominees_incomplete (an opening date while
+    an award lacks its five). Auth: AFC poll admins and KOL admins (401 need_signed, 403 kol_admin_only, 404
+    awards_edition_not_found). Consumed by KolJudgesAdmin.tsx (kolJudgingAdminApi.get / setUp)."""
+    edition, refusal = _admin(request, edition_slug)
+    if refusal:
+        return refusal
+    if request.method == "POST":
+        from .views import PollFieldError, _parse_moment
+
+        data = request.data if isinstance(request.data, dict) else {}
+        try:
+            opens_at = _parse_moment(data.get("opens_at"), "opens_at")
+            closes_at = _parse_moment(data.get("closes_at"), "closes_at")
+        except PollFieldError as error:
+            return _refuse(str(error), "kol_bad_dates")
+        current = KolJudgingRound.objects.filter(edition=edition).first()
+        effective_open = opens_at or (current.opens_at if current else None)
+        effective_close = closes_at or (current.closes_at if current else None)
+        if effective_open and effective_close and effective_close <= effective_open:
+            return _refuse("Judging must close after it opens.", "kol_bad_dates")
+        try:
+            ensure_judging_round(edition, opens_at=opens_at, closes_at=closes_at)
+        except JudgingError as error:
+            return _refuse(str(error), error.code)
+    return Response(_admin_payload(edition), status=status.HTTP_200_OK)
+
+
+@api_view(["PUT"])
+def admin_nominees(request, edition_slug, question_id):
+    """PUT {creator_ids: [int]} -> the payload: one award's nominees, in that order (set_nominees). Sets judging up
+    first when it is not yet. 400 kol_judging_bad_nominees / kol_judging_nominees_incomplete, 409
+    kol_judging_nominees_locked (judging has opened), 404 kol_judging_award_not_found. Consumed by KolJudgesAdmin.tsx
+    (kolJudgingAdminApi.setNominees)."""
+    edition, refusal = _admin(request, edition_slug)
+    if refusal:
+        return refusal
+    round_ = ensure_judging_round(edition)
+    question = round_.poll.questions.filter(pk=question_id).first()
+    if question is None:
+        return _refuse("Award not found", "kol_judging_award_not_found", status.HTTP_404_NOT_FOUND)
+    data = request.data if isinstance(request.data, dict) else {}
+    try:
+        set_nominees(round_, question, data.get("creator_ids"))
+    except JudgingError as error:
+        locked = error.code == "kol_judging_nominees_locked"
+        return _refuse(str(error), error.code, status.HTTP_409_CONFLICT if locked else status.HTTP_400_BAD_REQUEST)
+    return Response(_admin_payload(edition), status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+def admin_candidates(request, edition_slug):
+    """POST {handle, name?} -> {creator_id, name, handle, created} (design call 8: a nominee who was never on the list
+    nor written in). The handle (or a pasted profile link) is looked up in the edition's creators' round; nobody has
+    it -> a write-in is made through the round's own kol_nominations._create_write_in (the ONE way a candidate is made;
+    added_by NULL: an admin added them). 400 kol_bad_handle, kol_handle_unavailable (switched off), kol_round_missing
+    (the edition has no creators' round). Consumed by KolJudgesAdmin.tsx (kolJudgingAdminApi.addCandidate)."""
+    from .models import KolNominationRound
+
+    edition, refusal = _admin(request, edition_slug)
+    if refusal:
+        return refusal
+    creators_round = KolNominationRound.objects.select_related("poll").filter(edition=edition).first()
+    if creators_round is None:
+        return _refuse("Set the creators' round up first.", "kol_round_missing")
+    data = request.data if isinstance(request.data, dict) else {}
+    handle = kol_nominations.handle_from_text(data.get("handle"))
+    bad_handle = _refuse("Type their TikTok @handle: letters, numbers, _ and . only.", "kol_bad_handle")
+    if not handle:
+        return bad_handle
+    candidate, unavailable = kol_nominations._candidate_for_handle(creators_round, handle)
+    if unavailable:
+        return _refuse("That person has been taken out of this round.", unavailable)
+    created = False
+    if candidate is None:
+        if not kol_nominations.HANDLE_RE.match(handle):
+            return bad_handle
+        try:
+            candidate = kol_nominations._create_write_in(
+                creators_round, None, handle, kol_nominations._clean_name(data.get("name"), handle))
+            created = True
+        except IntegrityError:                       # added from two tabs in the same instant: one row
+            candidate, unavailable = kol_nominations._candidate_for_handle(creators_round, handle)
+            if candidate is None:
+                return _refuse("That person has been taken out of this round.", "kol_handle_unavailable")
+    return Response({"creator_id": candidate.pk, "name": candidate.name, "handle": candidate.tiktok_handle,
+                     "created": created}, status=status.HTTP_200_OK)
+
+
+def _clean_judge_name(raw):
+    """A judge's name: control characters out, runs of spaces folded; "" when empty or longer than JUDGE_NAME_MAX
+    (refused, never cut: a judge's name goes on Garena's file)."""
+    text = kol_nominations._CONTROL_CHARS.sub("", raw) if isinstance(raw, str) else ""
+    text = " ".join(text.split())
+    return text if 0 < len(text) <= JUDGE_NAME_MAX else ""
+
+
+def _judge_fields(data, partial):
+    """({field: value}, refusal) for the judge fields in `data`. `partial` (PATCH) validates only the keys sent."""
+    fields = {}
+    if not partial or "name" in data:
+        name = _clean_judge_name(data.get("name"))
+        if not name:
+            return None, _refuse(f"Type the judge's name (at most {JUDGE_NAME_MAX} characters).",
+                                 "kol_judging_bad_name")
+        fields["name"] = name
+    for key, cleaner in (("email", kol_nominations.clean_email), ("whatsapp", kol_nominations.clean_whatsapp)):
+        if key in data:
+            value, problem = cleaner(data.get(key))
+            if problem:
+                return None, _refuse(kol_nominations.CONTACT_REFUSALS[problem], problem)
+            fields[key] = value
+    if "active" in data:
+        if not isinstance(data.get("active"), bool):
+            return None, _refuse("active must be true or false", "kol_bad_active")
+        fields["active"] = data["active"]
+    return fields, None
+
+
+@api_view(["POST"])
+def admin_judges(request, edition_slug):
+    """POST {name, email?, whatsapp?} -> the payload with the new judge. Email and WhatsApp are validated like the
+    creators' (kol_nominations.clean_email / clean_whatsapp). 400 kol_judging_bad_name, kol_bad_email,
+    kol_bad_whatsapp, kol_whatsapp_country_code. Consumed by KolJudgesAdmin.tsx (kolJudgingAdminApi.addJudge)."""
+    from .models import KolJudge
+
+    edition, refusal = _admin(request, edition_slug)
+    if refusal:
+        return refusal
+    data = request.data if isinstance(request.data, dict) else {}
+    fields, refusal = _judge_fields({key: data.get(key) for key in ("name", "email", "whatsapp") if key in data},
+                                    partial=False)
+    if refusal:
+        return refusal
+    KolJudge.objects.create(edition=edition, **fields)
+    return Response(_admin_payload(edition), status=status.HTTP_200_OK)
+
+
+def _edition_judge(edition, judge_id):
+    from .models import KolJudge
+
+    return KolJudge.objects.filter(pk=judge_id, edition=edition).first()
+
+
+def _no_judge():
+    return _refuse("Judge not found", "kol_judge_not_found", status.HTTP_404_NOT_FOUND)
+
+
+@api_view(["PATCH"])
+def admin_judge(request, edition_slug, judge_id):
+    """PATCH {name?, email?, whatsapp?, active?} -> the payload. Switching a judge off revokes their live codes at
+    once (their cookie stops) and takes their ranking out of the results; switching them back on needs a new code.
+    "" clears the email or WhatsApp. 400 as admin_judges plus kol_bad_active; 404 kol_judge_not_found (also for
+    another edition's judge). Consumed by KolJudgesAdmin.tsx (kolJudgingAdminApi.updateJudge)."""
+    edition, refusal = _admin(request, edition_slug)
+    if refusal:
+        return refusal
+    judge = _edition_judge(edition, judge_id)
+    if judge is None:
+        return _no_judge()
+    data = request.data if isinstance(request.data, dict) else {}
+    fields, refusal = _judge_fields(data, partial=True)
+    if refusal:
+        return refusal
+    for key, value in fields.items():
+        setattr(judge, key, value)
+    if fields:
+        judge.save(update_fields=list(fields))
+    if fields.get("active") is False:
+        KolJudgeCode.objects.filter(judge=judge, revoked_at__isnull=True).update(revoked_at=timezone.now())
+    return Response(_admin_payload(edition), status=status.HTTP_200_OK)
+
+
+def _code_answer(edition, judge, plain):
+    link = judge_link(edition, plain)
+    answer = Response({"code": plain, "link": link}, status=status.HTTP_200_OK)
+    answer["Cache-Control"] = "no-store"
+    return answer
+
+
+@api_view(["GET", "POST"])
+def admin_judge_code(request, edition_slug, judge_id):
+    """GET / POST polls/admin/kol-judging/<edition_slug>/judges/<judge_id>/code/
+
+    POST makes a NEW code for the judge (revoking the old one; their ranking stays) and answers {code, link, message}.
+    GET reads the live code back from its sealed copy, same answer. Cache-Control: no-store, never logged. 404
+    kol_code_not_found (no live code) / kol_code_unreadable / kol_judge_not_found; 400 kol_judging_judge_off (a judge
+    switched off gets no code). Consumed by KolJudgesAdmin.tsx (kolJudgingAdminApi.newCode / readCode)."""
+    edition, refusal = _admin(request, edition_slug)
+    if refusal:
+        return refusal
+    judge = _edition_judge(edition, judge_id)
+    if judge is None:
+        return _no_judge()
+    if request.method == "POST":
+        if not judge.active:
+            return _refuse("Switch the judge back on first.", "kol_judging_judge_off")
+        return _code_answer(edition, judge, new_judge_code(judge))
+    code = (KolJudgeCode.objects.filter(judge=judge, revoked_at__isnull=True)
+            .order_by("-created_at", "-code_id").first())
+    if code is None:
+        return _refuse("Code not found", "kol_code_not_found", status.HTTP_404_NOT_FOUND)
+    plain = kol_nominations.unseal_code(code.code_sealed)
+    if not plain:
+        return _refuse("This code cannot be read back. Make a new one.", "kol_code_unreadable",
+                       status.HTTP_404_NOT_FOUND)
+    return _code_answer(edition, judge, plain)
+
+
+def _cell(value):
+    """A CSV cell that a spreadsheet will not run as a formula (a name typed as "=..." stays text)."""
+    text = "" if value is None else str(value)
+    return f"'{text}" if text[:1] in ("=", "+", "-", "@") else text
+
+
+@api_view(["GET"])
+def admin_results_csv(request, edition_slug):
+    """GET polls/admin/kol-judging/<edition_slug>/results.csv -> text/csv attachment (Garena's sign-off file). First
+    block: per award per nominee, place, points, firsts, average place, panel score out of 30. A blank row. Second
+    block: per judge with a saved ranking, per award, the five names in place order and whether it counts. 400
+    kol_judging_missing before judging is set up. Consumed by KolJudgesAdmin.tsx (kolJudgingAdminApi.resultsCsv)."""
+    import csv
+    import io
+
+    from django.http import HttpResponse
+
+    from .models import KolJudge
+
+    edition, refusal = _admin(request, edition_slug)
+    if refusal:
+        return refusal
+    round_ = KolJudgingRound.objects.select_related("poll").filter(edition=edition).first()
+    if round_ is None:
+        return _refuse("Set judging up first.", "kol_judging_missing")
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["award", "place", "name", "tiktok_handle", "points", "firsts", "average_place",
+                     f"panel_score_out_of_{PANEL_SHARE}"])
+    for award in results(round_):
+        for row in award["nominees"]:
+            writer.writerow([_cell(award["name"]), row["place"], _cell(row["name"]), _cell(row["handle"]),
+                             row["points"], row["firsts"],
+                             "" if row["average_place"] is None else row["average_place"], row["panel_score"]])
+    writer.writerow([])
+    writer.writerow(["judge", "award", "1st", "2nd", "3rd", "4th", "5th", "counts"])
+    counted = counted_judge_keys(round_)
+    names = {nominee.nominee_id: nominee.creator.name
+             for nominee in KolNominee.objects.filter(round=round_).select_related("creator")}
+    judges = list(KolJudge.objects.filter(edition=edition))
+    stored = _ranks_by_key(round_, [judge_key(round_, judge) for judge in judges])
+    for judge in judges:
+        key = judge_key(round_, judge)
+        if key not in stored:
+            continue
+        for question in round_.poll.questions.order_by("order"):
+            placed = [names.get(nid, "") for nid in stored[key].get(question.question_id, [])]
+            placed += [""] * (NOMINEES_PER_AWARD - len(placed))
+            writer.writerow([_cell(judge.name), _cell(question.prompt), *[_cell(name) for name in placed],
+                             "yes" if key in counted else "no"])
+    answer = HttpResponse("﻿" + buffer.getvalue(), content_type="text/csv; charset=utf-8")
+    answer["Content-Disposition"] = f'attachment; filename="kol-judging-{edition.slug}.csv"'
+    answer["Cache-Control"] = "no-store"
+    return answer

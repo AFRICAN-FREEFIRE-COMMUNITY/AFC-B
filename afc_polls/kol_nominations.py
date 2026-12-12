@@ -1432,7 +1432,9 @@ def admin_code(request, edition_slug, code_id):
 
 @api_view(["PATCH"])
 def admin_creator(request, edition_slug, creator_id):
-    """PATCH {active: bool}, {merge_into: creator_id}, {email?, whatsapp?} or {ballot_counts: bool}.
+    """PATCH {active: bool}, {merge_into: creator_id}, {name}, {email?, whatsapp?} or {ballot_counts: bool}.
+
+    name (#671): the creator's display name as an admin types it (_rename); 400 kol_bad_name when empty.
 
     ballot_counts (#657, owner 27 Nov 2026: "do a separate switch for that"): whether this creator's own saved ballot
     counts. Off leaves their ballot saved but out of the tally, "Have nominated" and Garena's live page; it does not
@@ -1457,6 +1459,8 @@ def admin_creator(request, edition_slug, creator_id):
     data = request.data if isinstance(request.data, dict) else {}
     if "merge_into" in data:
         return _merge(edition, creator, data.get("merge_into"))
+    if "name" in data:
+        return _rename(creator, data.get("name"))
     if "email" in data or "whatsapp" in data:
         return _admin_contact(creator, data)
     if "ballot_counts" in data:
@@ -1500,6 +1504,19 @@ def _merge(edition, source, raw_target):
         ensure_round(edition)              # both have an option in every award before picks move
     merge_write_in(source, target)
     return Response({"message": "Merged", "active": False, "merged_into": target.pk}, status=status.HTTP_200_OK)
+
+
+def _rename(creator, raw):
+    """admin_creator's name branch (#671 design call 8: a nominee's name must match Garena's nominee posts). Every page
+    reads the name live off the creator; the option labels follow so the poll engine's own rows agree (their slugs
+    stay: a slug is a bookmark). 400 kol_bad_name when nothing is left after cleaning."""
+    name = _clean_name(raw, "")
+    if not name:
+        return _refuse("Type a name.", "kol_bad_name")
+    KolCreator.objects.filter(pk=creator.pk).update(name=name)
+    PollOption.objects.filter(Q(kol_creator_link__creator=creator) | Q(kol_nominee_link__creator=creator)).update(
+        label=name)
+    return Response({"message": "Saved", "name": name}, status=status.HTTP_200_OK)
 
 
 def _admin_contact(creator, data):

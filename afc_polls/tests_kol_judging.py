@@ -397,3 +397,275 @@ class KolJudgeBallotTests(TestCase):
         self.client.cookies.pop(JUDGE_COOKIE_NAME)
         self.client.cookies[COOKIE_NAME] = signing.dumps({"c": code_id}, salt=COOKIE_SALT)
         self.assertEqual(judge_ballot(self.client, self.edition).json()["code"], "kol_code_needed")
+
+
+# ── Task 3: results and the admin endpoints ──
+
+import csv
+import io
+
+from .kol_judging import counted_judge_keys, results
+from .tests import make_user
+from .tests_kol_nominations import client_for, kol_admin_user
+
+
+def ranked_by(round_, edition, judge, order_of=None, awards=None):
+    """Open `judge`'s ranking and save every award ranked in the admin's order (or `order_of(question)`)."""
+    client = APIClient()
+    judge_door(client, edition, new_judge_code(judge))
+    ranks = full_ranks(round_, awards=awards)
+    if order_of:
+        for question in round_.poll.questions.order_by("order"):
+            if str(question.question_id) in ranks:
+                ranks[str(question.question_id)] = order_of(question)
+    answer = judge_save(client, edition, ranks)
+    assert answer.status_code == 200, answer.content
+    return client
+
+
+class KolJudgingResultsTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.edition = kol_edition()
+        self.creators = five_creators(self.edition)
+        self.round = open_judging(self.edition, self.creators)
+        self.first_award = self.round.poll.questions.order_by("order").first()
+
+    def award(self, question=None):
+        question = question or self.first_award
+        return next(entry for entry in results(self.round) if entry["question_id"] == question.question_id)
+
+    def test_points_and_panel_score(self):
+        one, two = add_judge(self.edition, name="A"), add_judge(self.edition, name="B")
+        ranked_by(self.round, self.edition, one)
+        ranked_by(self.round, self.edition, two)
+        self.assertEqual(len(counted_judge_keys(self.round)), 2)
+        rows = self.award()["nominees"]
+        ids = nominee_ids(self.round, self.first_award)
+        by_id = {row["nominee_id"]: row for row in rows}
+        self.assertEqual(by_id[ids[0]]["points"], 10)
+        self.assertEqual(by_id[ids[0]]["firsts"], 2)
+        self.assertEqual(by_id[ids[0]]["average_place"], 1.0)
+        self.assertEqual(by_id[ids[0]]["panel_score"], 30.0)
+        self.assertEqual(by_id[ids[4]]["points"], 2)
+        self.assertEqual(by_id[ids[4]]["panel_score"], 6.0)
+        self.assertEqual([row["nominee_id"] for row in rows], ids)        # sorted by points
+        self.assertEqual([row["place"] for row in rows], [1, 2, 3, 4, 5])
+        self.assertEqual(len(results(self.round)), 6)
+
+    def test_split_panel_and_ties(self):
+        """Two judges who disagree: points add up, a tie stays a tie (no tie-break is invented)."""
+        one, two = add_judge(self.edition, name="A"), add_judge(self.edition, name="B")
+        ids = nominee_ids(self.round, self.first_award)
+        ranked_by(self.round, self.edition, one)
+        ranked_by(self.round, self.edition, two, order_of=lambda q: (
+            list(reversed(ids)) if q.pk == self.first_award.pk else nominee_ids(self.round, q)))
+        rows = {row["nominee_id"]: row for row in self.award()["nominees"]}
+        for nominee_id in ids:
+            self.assertEqual(rows[nominee_id]["points"], 6)               # 5+1, 4+2, 3+3, ...
+            self.assertEqual(rows[nominee_id]["panel_score"], 18.0)
+        self.assertEqual(rows[ids[0]]["firsts"], 1)
+        self.assertEqual(rows[ids[2]]["average_place"], 3.0)
+        self.assertEqual({row["place"] for row in rows.values()}, {1})          # all five share 1st place
+
+    def test_partial_ballot_does_not_count(self):
+        full, partial = add_judge(self.edition, name="Full"), add_judge(self.edition, name="Half")
+        ranked_by(self.round, self.edition, full)
+        ranked_by(self.round, self.edition, partial, awards=5)
+        self.assertEqual(counted_judge_keys(self.round), {judge_key(self.round, full)})
+        top = max(self.award()["nominees"], key=lambda row: row["points"])
+        self.assertEqual(top["points"], 5)
+
+    def test_switched_off_judge_leaves_results_and_cookie(self):
+        admin = client_for(make_user("koljudgeboss", role="admin"))
+        keep, gone = add_judge(self.edition, name="Keep"), add_judge(self.edition, name="Gone")
+        ranked_by(self.round, self.edition, keep)
+        gone_client = ranked_by(self.round, self.edition, gone)
+        self.assertEqual(len(counted_judge_keys(self.round)), 2)
+        answer = admin.patch(f"/polls/admin/kol-judging/{self.edition.slug}/judges/{gone.pk}/", {"active": False},
+                             format="json")
+        self.assertEqual(answer.status_code, 200, answer.content)
+        self.assertEqual(counted_judge_keys(self.round), {judge_key(self.round, keep)})
+        self.assertEqual(judge_ballot(gone_client, self.edition).status_code, 401)
+        self.assertFalse(KolJudgeCode.objects.filter(judge=gone, revoked_at__isnull=True).exists())
+        self.assertEqual(max(row["points"] for row in self.award()["nominees"]), 5)
+
+    def test_no_counted_judges_scores_zero(self):
+        for row in self.award()["nominees"]:
+            self.assertEqual(row["points"], 0)
+            self.assertEqual(row["panel_score"], 0)
+            self.assertIsNone(row["average_place"])
+
+
+class KolJudgingAdminTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.edition = kol_edition()
+        self.creators = five_creators(self.edition)
+        self.admin = client_for(make_user("koljudgeadmin", role="admin"))
+        self.base = f"/polls/admin/kol-judging/{self.edition.slug}/"
+
+    def set_up_round(self):
+        answer = self.admin.post(self.base, {}, format="json")
+        self.assertEqual(answer.status_code, 200, answer.content)
+        return KolJudgingRound.objects.get(edition=self.edition)
+
+    def test_admin_auth(self):
+        from .kol_nominations import ensure_round
+
+        self.assertEqual(APIClient().get(self.base).status_code, 401)
+        self.assertEqual(client_for(make_user("koljudgeplayer")).get(self.base).json()["code"], "kol_admin_only")
+        garena = client_for(kol_admin_user("koljudgegarena"))
+        self.assertEqual(garena.get(self.base).status_code, 404)            # no KOL round on this edition yet
+        ensure_round(self.edition)
+        self.assertEqual(garena.get(self.base).status_code, 200)
+        answer = self.admin.get(self.base)
+        self.assertEqual(answer.status_code, 200)
+        self.assertIsNone(answer.json()["round"])
+
+    def test_set_up_dates_and_nominees_through_the_tab(self):
+        round_ = self.set_up_round()
+        body = self.admin.get(self.base).json()
+        self.assertEqual(len(body["awards"]), 6)
+        self.assertEqual(body["round"]["state"], "not_open")
+        opens = (timezone.now() - timedelta(hours=1)).isoformat()
+        closes = (timezone.now() + timedelta(days=1)).isoformat()
+        answer = self.admin.post(self.base, {"opens_at": opens, "closes_at": closes}, format="json")
+        self.assertEqual(answer.json()["code"], "kol_judging_nominees_incomplete")
+        for award in body["awards"]:
+            answer = self.admin.put(f"{self.base}nominees/{award['question_id']}/",
+                                    {"creator_ids": [c.pk for c in self.creators]}, format="json")
+            self.assertEqual(answer.status_code, 200, answer.content)
+        answer = self.admin.post(self.base, {"opens_at": opens, "closes_at": closes}, format="json")
+        self.assertEqual(answer.status_code, 200, answer.content)
+        self.assertEqual(answer.json()["round"]["state"], "open")
+        award = answer.json()["awards"][0]
+        self.assertEqual([n["creator_id"] for n in award["nominees"]], [c.pk for c in self.creators])
+        self.assertEqual(self.admin.post(self.base, {"opens_at": closes, "closes_at": opens}, format="json")
+                         .json()["code"], "kol_bad_dates")
+        round_.refresh_from_db()
+        self.assertEqual(round_.state(), "open")
+
+    def test_nominees_put_locked_after_open(self):
+        round_ = open_judging(self.edition, self.creators)
+        question = round_.poll.questions.order_by("order").first()
+        answer = self.admin.put(f"{self.base}nominees/{question.question_id}/",
+                                {"creator_ids": [c.pk for c in self.creators]}, format="json")
+        self.assertEqual(answer.status_code, 409)
+        self.assertEqual(answer.json()["code"], "kol_judging_nominees_locked")
+        bad = self.admin.put(f"{self.base}nominees/999999/", {"creator_ids": []}, format="json")
+        self.assertEqual(bad.status_code, 404)
+
+    def test_nominees_put_refuses_bad_list(self):
+        question = self.set_up_round().poll.questions.order_by("order").first()
+        answer = self.admin.put(f"{self.base}nominees/{question.question_id}/", {"creator_ids": "all"},
+                                format="json")
+        self.assertEqual(answer.status_code, 400)
+        self.assertEqual(answer.json()["code"], "kol_judging_bad_nominees")
+
+    def test_add_judge_and_contact_validation(self):
+        answer = self.admin.post(f"{self.base}judges/", {"name": "  Ada  Judge ", "email": "ada@example.com",
+                                                         "whatsapp": "+234 801 234 5678"}, format="json")
+        self.assertEqual(answer.status_code, 200, answer.content)
+        judge = KolJudge.objects.get(edition=self.edition)
+        self.assertEqual((judge.name, judge.email, judge.whatsapp), ("Ada Judge", "ada@example.com", "+2348012345678"))
+        for body, code in (({"name": ""}, "kol_judging_bad_name"), ({"name": "x" * 121}, "kol_judging_bad_name"),
+                           ({"name": "B", "whatsapp": "08012345678"}, "kol_whatsapp_country_code"),
+                           ({"name": "B", "email": "nope"}, "kol_bad_email")):
+            answer = self.admin.post(f"{self.base}judges/", body, format="json")
+            self.assertEqual(answer.status_code, 400, body)
+            self.assertEqual(answer.json()["code"], code)
+        answer = self.admin.patch(f"{self.base}judges/{judge.pk}/", {"whatsapp": "0801"}, format="json")
+        self.assertEqual(answer.json()["code"], "kol_whatsapp_country_code")
+        answer = self.admin.patch(f"{self.base}judges/{judge.pk}/", {"name": "Ada J", "email": ""}, format="json")
+        self.assertEqual(answer.status_code, 200)
+        judge.refresh_from_db()
+        self.assertEqual((judge.name, judge.email), ("Ada J", ""))
+        self.assertEqual(self.admin.patch(f"{self.base}judges/999999/", {"active": False}, format="json").status_code,
+                         404)
+        other = kol_edition(slug="kol-elsewhere")
+        stranger = add_judge(other, name="Not Here")
+        self.assertEqual(self.admin.patch(f"{self.base}judges/{stranger.pk}/", {"name": "x"}, format="json")
+                         .status_code, 404)
+
+    def test_code_copy_and_csv(self):
+        round_ = open_judging(self.edition, self.creators)
+        judge = add_judge(self.edition, name="Ada")
+        made = self.admin.post(f"{self.base}judges/{judge.pk}/code/")
+        self.assertEqual(made.status_code, 200, made.content)
+        self.assertEqual(made["Cache-Control"], "no-store")
+        code = made.json()["code"]
+        self.assertTrue(made.json()["link"].endswith(f"/awards/{self.edition.slug}/judge#{code}"))
+        read = self.admin.get(f"{self.base}judges/{judge.pk}/code/")
+        self.assertEqual(read.json()["code"], code)
+        self.assertEqual(read["Cache-Control"], "no-store")
+        nobody = add_judge(self.edition, name="No Code")
+        self.assertEqual(self.admin.get(f"{self.base}judges/{nobody.pk}/code/").json()["code"], "kol_code_not_found")
+        client = APIClient()
+        judge_door(client, self.edition, code)
+        judge_save(client, self.edition, full_ranks(round_))
+        body = self.admin.get(self.base).json()
+        row = next(entry for entry in body["judges"] if entry["judge_id"] == judge.pk)
+        self.assertTrue(row["counts"])
+        self.assertEqual(row["awards_done"], 6)
+        self.assertEqual(row["ranks"], full_ranks(round_))
+        self.assertEqual(body["counted"], 1)
+        answer = self.admin.get(f"{self.base}results.csv")
+        self.assertEqual(answer.status_code, 200)
+        self.assertIn("text/csv", answer["Content-Type"])
+        rows = list(csv.reader(io.StringIO(answer.content.decode("utf-8-sig"))))
+        self.assertEqual(rows[0][0], "award")
+        blank = rows.index([])
+        self.assertEqual(blank - 1, 6 * 5)
+        self.assertEqual(rows[blank + 1][0], "judge")
+        self.assertEqual(len(rows) - blank - 2, 6)                          # one judge, one row per award
+        self.assertIn("Ada", rows[blank + 2][0])
+
+    def test_add_candidate_by_handle(self):
+        from .kol_nominations import ensure_round
+
+        ensure_round(self.edition)
+        answer = self.admin.post(f"{self.base}candidates/", {"handle": "@New.Voice", "name": "New Voice"},
+                                 format="json")
+        self.assertEqual(answer.status_code, 200, answer.content)
+        body = answer.json()
+        self.assertTrue(body["created"])
+        made = KolCreator.objects.get(pk=body["creator_id"])
+        self.assertEqual((made.origin, made.added_by_id, made.tiktok_handle), (KolCreator.WRITE_IN, None, "new.voice"))
+        again = self.admin.post(f"{self.base}candidates/", {"handle": "https://www.tiktok.com/@new.voice"},
+                                format="json").json()
+        self.assertEqual((again["creator_id"], again["created"]), (made.pk, False))
+        listed = self.admin.post(f"{self.base}candidates/", {"handle": self.creators[0].tiktok_handle},
+                                 format="json").json()
+        self.assertEqual((listed["creator_id"], listed["created"]), (self.creators[0].pk, False))
+        self.assertEqual(self.admin.post(f"{self.base}candidates/", {"handle": "x"}, format="json").json()["code"],
+                         "kol_bad_handle")
+        KolCreator.objects.filter(pk=made.pk).update(active=False)
+        self.assertEqual(self.admin.post(f"{self.base}candidates/", {"handle": "new.voice"}, format="json")
+                         .json()["code"], "kol_handle_unavailable")
+
+    def test_add_candidate_needs_the_creators_round(self):
+        answer = self.admin.post(f"{self.base}candidates/", {"handle": "someone"}, format="json")
+        self.assertEqual(answer.status_code, 400)
+        self.assertEqual(answer.json()["code"], "kol_round_missing")
+
+    def test_rename_creator(self):
+        from .kol_nominations import ensure_round
+
+        ensure_round(self.edition)
+        round_ = open_judging(self.edition, self.creators)
+        target = self.creators[0]
+        answer = self.admin.patch(f"/polls/admin/kol-nominations/{self.edition.slug}/creators/{target.pk}/",
+                                  {"name": "JOKKIE"}, format="json")
+        self.assertEqual(answer.status_code, 200, answer.content)
+        judge = add_judge(self.edition)
+        client = APIClient()
+        payload = judge_door(client, self.edition, new_judge_code(judge)).json()
+        self.assertIn("JOKKIE", [n["name"] for n in payload["awards"][0]["nominees"]])
+        self.assertEqual(PollOption.objects.get(kol_nominee_link__creator=target,
+                                                question=round_.poll.questions.order_by("order").first()).label,
+                         "JOKKIE")
+        answer = self.admin.patch(f"/polls/admin/kol-nominations/{self.edition.slug}/creators/{target.pk}/",
+                                  {"name": "  "}, format="json")
+        self.assertEqual(answer.status_code, 400)
+        self.assertEqual(answer.json()["code"], "kol_bad_name")

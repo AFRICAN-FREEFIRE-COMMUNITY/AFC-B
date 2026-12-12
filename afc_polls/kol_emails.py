@@ -186,17 +186,29 @@ def email_picks(round_, creator, picks, *, send=None):
     return row
 
 
-def last_code_emails(creator_ids):
-    """{creator_id: {status, at, error}} of each creator's latest CODE email, for the admin tab. A QUEUED one older
-    than STALE_AFTER reads as failed (kol_email_interrupted): its thread was cut short."""
+def _last_emails(owner_ids, *, owner_field, kind):
+    """{owner id: {status, at, error, to}} of each owner's latest email of `kind`, where the owner is the row's
+    `owner_field` ("creator_id" or "judge_id"). A QUEUED one older than STALE_AFTER reads as failed
+    (kol_email_interrupted): its thread was cut short. One reader for both admin tabs."""
     latest = {}
-    for row in (KolEmail.objects.filter(creator_id__in=list(creator_ids), kind=KolEmail.CODE)
-                .order_by("creator_id", "-queued_at", "-email_id")):
-        if row.creator_id in latest:
+    for row in (KolEmail.objects.filter(**{f"{owner_field}__in": list(owner_ids)}, kind=kind)
+                .order_by(owner_field, "-queued_at", "-email_id")):
+        owner = getattr(row, owner_field)
+        if owner in latest:
             continue
         status, error = row.status, row.error
         if status == KolEmail.QUEUED and row.queued_at <= timezone.now() - STALE_AFTER:
             status, error = KolEmail.FAILED, "kol_email_interrupted"
-        latest[row.creator_id] = {"status": status, "at": row.finished_at or row.queued_at, "error": error,
-                                  "to": row.to_address}
+        latest[owner] = {"status": status, "at": row.finished_at or row.queued_at, "error": error,
+                         "to": row.to_address}
     return latest
+
+
+def last_code_emails(creator_ids):
+    """{creator_id: {status, at, error, to}} of each creator's latest CODE email, for the Nominations tab."""
+    return _last_emails(creator_ids, owner_field="creator_id", kind=KolEmail.CODE)
+
+
+def last_judge_emails(judge_ids):
+    """{judge_id: {status, at, error, to}} of each judge's latest invitation, for the Judges tab (#671)."""
+    return _last_emails(judge_ids, owner_field="judge_id", kind=KolEmail.JUDGE_CODE)

@@ -55,6 +55,21 @@ urlpatterns = [
          name="polls_admin_kol_emails"),                                                        # POST (#646)
     path("admin/kol-nominations/<slug:edition_slug>/metrics/", kol_metrics.admin_metrics,
          name="polls_admin_kol_metrics"),                                                        # GET (#653)
+    # The KOL judges' ranking, admin side (inbox #671). See kol_judging.py.
+    path("admin/kol-judging/<slug:edition_slug>/", kol_judging.admin_round,
+         name="polls_admin_kol_judging"),                                                       # GET, POST
+    path("admin/kol-judging/<slug:edition_slug>/nominees/<int:question_id>/", kol_judging.admin_nominees,
+         name="polls_admin_kol_judging_nominees"),                                              # PUT
+    path("admin/kol-judging/<slug:edition_slug>/candidates/", kol_judging.admin_candidates,
+         name="polls_admin_kol_judging_candidates"),                                            # POST
+    path("admin/kol-judging/<slug:edition_slug>/judges/", kol_judging.admin_judges,
+         name="polls_admin_kol_judging_judges"),                                                # POST
+    path("admin/kol-judging/<slug:edition_slug>/judges/<int:judge_id>/", kol_judging.admin_judge,
+         name="polls_admin_kol_judging_judge"),                                                 # PATCH
+    path("admin/kol-judging/<slug:edition_slug>/judges/<int:judge_id>/code/", kol_judging.admin_judge_code,
+         name="polls_admin_kol_judging_code"),                                                  # GET, POST
+    path("admin/kol-judging/<slug:edition_slug>/results.csv", kol_judging.admin_results_csv,
+         name="polls_admin_kol_judging_csv"),                                                   # GET
     path("admin/editions/", views.admin_editions, name="polls_admin_editions"),        # GET, POST
     path("admin/editions/<slug:slug>/", views.admin_edition_detail,
          name="polls_admin_edition_detail"),                                          # PATCH, DELETE
