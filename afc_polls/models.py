@@ -1395,19 +1395,26 @@ class KolEmail(models.Model):
     ... or to send to all", queued from the admin tab) or their own picks (#648: "request to send their own votes to
     their mails", from the ballot). Written by afc_polls.kol_emails, which sends on a paced thread and records how it
     went here; the admin tab shows the latest CODE email per creator. Never holds the code itself: the sender reads it
-    from the creator's live KolVoterCode when the message goes out."""
+    from the creator's live KolVoterCode when the message goes out.
+
+    JUDGES (#671, owner 11 Dec 2026): a JUDGE_CODE row is the invitation to a KOL judge (KolJudge) with their personal
+    code; `creator` is then NULL and `judge` set. One table and one sender (kol_emails) own every KOL email, so the
+    judges' invitations are paced and retried exactly like the creators' codes."""
 
     CODE = "code"
     PICKS = "picks"
-    KIND_CHOICES = [(CODE, "Personal code"), (PICKS, "Their own picks")]
+    JUDGE_CODE = "judge_code"
+    KIND_CHOICES = [(CODE, "Personal code"), (PICKS, "Their own picks"), (JUDGE_CODE, "A judge's invitation")]
     QUEUED = "queued"
     SENT = "sent"
     FAILED = "failed"
     STATUS_CHOICES = [(QUEUED, "Queued"), (SENT, "Sent"), (FAILED, "Failed")]
 
     email_id = models.AutoField(primary_key=True)
-    creator = models.ForeignKey(KolCreator, on_delete=models.CASCADE, related_name="emails")
-    kind = models.CharField(max_length=8, choices=KIND_CHOICES, default=CODE)
+    # Exactly one of creator / judge is set: a creator's code or picks, or a judge's invitation (#671).
+    creator = models.ForeignKey(KolCreator, on_delete=models.CASCADE, related_name="emails", null=True, blank=True)
+    judge = models.ForeignKey("KolJudge", on_delete=models.CASCADE, related_name="emails", null=True, blank=True)
+    kind = models.CharField(max_length=12, choices=KIND_CHOICES, default=CODE)
     to_address = models.EmailField(max_length=254)
     status = models.CharField(max_length=8, choices=STATUS_CHOICES, default=QUEUED)
     # Why a FAILED one failed, as a code the tab translates (kol_email_send_failed, kol_code_gone, ...).
@@ -1469,3 +1476,92 @@ class KolBallotEvent(models.Model):
 
     def __str__(self):
         return f"kol ballot event {self.event_id} ({self.kind})"
+
+
+# ── The KOL Awards judges' vote (inbox #671, owner 11 Dec 2026) ──
+# Design: WEBSITE/tasks/kol-judges-design-2026-12-11.md. Garena's process gives a panel of five blind judges 30 of each
+# KOL Award winner's score. Each judge opens a personal link (a code, no AFC account, like the creators' round) and
+# RANKS the five nominees of every award; 1st is worth 5 points down to 1 for 5th. The rankings are an ordinary Poll
+# (six ranking questions), written only through afc_polls.kol_judging, which owns every rule below.
+
+
+class KolJudgingRound(models.Model):
+    """The judges' round of one KOL edition. The creators' round's sibling: its poll has no edition and stays a DRAFT
+    for the same reason (KolNominationRound's docstring), its dates are its own, and open / closed follows the SAME
+    rule (state is KolNominationRound.state itself, never a copy)."""
+
+    NOT_OPEN = KolNominationRound.NOT_OPEN
+    OPEN = KolNominationRound.OPEN
+    CLOSED = KolNominationRound.CLOSED
+
+    round_id = models.AutoField(primary_key=True)
+    edition = models.OneToOneField(AwardsEdition, on_delete=models.CASCADE, related_name="kol_judging")
+    poll = models.OneToOneField(Poll, on_delete=models.CASCADE, related_name="kol_judging")
+    opens_at = models.DateTimeField(null=True, blank=True)
+    closes_at = models.DateTimeField(null=True, blank=True)
+    # Wrong codes typed at the judges' door, all connections together (shown on the admin tab, never a lock).
+    failed_attempts = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    state = KolNominationRound.state            # DECIDE ONCE: the creators' round's own open / closed rule
+
+    def __str__(self):
+        return f"kol judging {self.edition_id}"
+
+
+class KolJudge(models.Model):
+    """One judge of a KOL edition, typed in by an admin on the Judges tab. Never shown to another judge (the panel is
+    BLIND, and its members never know each other): their name, email and WhatsApp number are read only by the admin
+    tab and the invitation email (kol_emails). `active = False` takes a judge off the panel: their code stops at once
+    and their ranking leaves the results."""
+
+    judge_id = models.AutoField(primary_key=True)
+    edition = models.ForeignKey(AwardsEdition, on_delete=models.CASCADE, related_name="kol_judges")
+    name = models.CharField(max_length=120)
+    email = models.EmailField(max_length=254, blank=True, default="")
+    whatsapp = models.CharField(max_length=20, blank=True, default="")      # "+<country code><number>"
+    active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["name", "judge_id"]
+
+    def __str__(self):
+        return f"judge {self.judge_id} of {self.edition_id}"
+
+
+class KolJudgeCode(models.Model):
+    """A judge's personal code: found by a keyed hash under its own domain (so a creator's code can never open a
+    judge's ballot), kept sealed for the admin's Copy code (R63), like KolVoterCode. A new code revokes the old one;
+    the ranking belongs to the judge, not the code (kol_judging.judge_key)."""
+
+    code_id = models.AutoField(primary_key=True)
+    judge = models.ForeignKey(KolJudge, on_delete=models.CASCADE, related_name="codes")
+    code_hash = models.CharField(max_length=64, unique=True)
+    code_sealed = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"judge code {self.code_id} of {self.judge_id}"
+
+
+class KolNominee(models.Model):
+    """One of the five nominees of one award in the judges' round: which creator of the edition (KolCreator) the
+    award's PollOption stands for. Option ids never leave the server; the judge's page speaks in nominee ids and
+    kol_judging maps them here. Set by an admin (kol_judging.set_nominees) only while judging has not opened."""
+
+    nominee_id = models.AutoField(primary_key=True)
+    round = models.ForeignKey(KolJudgingRound, on_delete=models.CASCADE, related_name="nominees")
+    question = models.ForeignKey(PollQuestion, on_delete=models.CASCADE, related_name="kol_nominees")
+    creator = models.ForeignKey(KolCreator, on_delete=models.CASCADE, related_name="judging_nominations")
+    option = models.OneToOneField(PollOption, on_delete=models.CASCADE, related_name="kol_nominee_link")
+    order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        unique_together = ("question", "creator")
+        ordering = ["question_id", "order", "nominee_id"]
+
+    def __str__(self):
+        return f"nominee {self.creator_id} in {self.question_id}"
