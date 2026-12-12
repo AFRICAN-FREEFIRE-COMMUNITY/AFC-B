@@ -669,3 +669,131 @@ class KolJudgingAdminTests(TestCase):
                                   {"name": "  "}, format="json")
         self.assertEqual(answer.status_code, 400)
         self.assertEqual(answer.json()["code"], "kol_bad_name")
+
+
+# ── Task 4: the invitation (message and email) ──
+
+import html as html_lib
+import re
+
+from afc_auth import outbox
+
+from . import kol_emails
+from .kol_messages import judge_code_email, judge_message_for
+from .models import KolEmail
+
+DASHES = re.compile("[\u2013\u2014]")
+
+
+def inline_judge_sender():
+    """kol_emails.start_sender replaced by an inline send with no waits (no thread in a test)."""
+    return mock.patch.object(kol_emails, "start_sender",
+                             lambda ids: kol_emails.send_code_emails(ids, sleep=lambda s: None))
+
+
+class KolJudgeInvitationTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        outbox.drain()
+        self.edition = kol_edition()
+        self.creators = five_creators(self.edition)
+        self.closes = timezone.now().replace(year=2026, month=12, day=13, hour=22, minute=59, second=0, microsecond=0)
+        self.round = open_judging(self.edition, self.creators, closes_at=self.closes)
+        self.admin = client_for(make_user("koljudgemailer", role="admin"))
+        self.base = f"/polls/admin/kol-judging/{self.edition.slug}/"
+
+    def test_judge_message_words(self):
+        judge = add_judge(self.edition, name="Ada")
+        text = judge_message_for(judge, "KOL-AAAA-BBBB", "https://x.test/awards/kol-2026/judge#KOL-AAAA-BBBB",
+                                 self.closes, self.edition.title)
+        for word in ("Hi Ada", "official invitation to judge", "Garena KOL Awards 2026", "not a third-party award",
+                     "all five nominees", "5 points", "all six awards", "KOL-AAAA-BBBB",
+                     "https://x.test/awards/kol-2026/judge#KOL-AAAA-BBBB", "13 December 2026, 22:59 (UTC)",
+                     "yours alone", "private"):
+            self.assertIn(word, text)
+        self.assertNotIn("AFC", text)
+        self.assertNotIn("African", text)
+        self.assertIsNone(DASHES.search(text))
+        undated = judge_message_for(judge, "KOL-AAAA-BBBB", "https://x.test/l", None, self.edition.title)
+        self.assertIn("until judging closes", undated)
+
+    def test_judge_email_words(self):
+        judge = add_judge(self.edition, name="Ada", email="ada@example.com")
+        link = "https://x.test/awards/kol-2026/judge#KOL-AAAA-BBBB"
+        subject, body, language = judge_code_email(judge, "KOL-AAAA-BBBB", link, self.closes, self.edition.title)
+        self.assertEqual(subject, "Official invitation: judge the Garena KOL Awards 2026")
+        self.assertEqual(language, "en")
+        text = html_lib.unescape(re.sub(r"<[^>]+>", " ", body))
+        for word in ("Hi Ada,", "KOL-AAAA-BBBB", "Open my ranking", "5 points", "13 December 2026, 22:59 (UTC)",
+                     "not a third-party award", "no other judge"):
+            self.assertIn(word, " ".join(text.split()))
+        self.assertIn(f'href="{link}"', body)
+        self.assertIsNone(DASHES.search(body))
+        from .kol_messages import JUDGE_HOSTED
+
+        without_hosted = " ".join(text.split()).replace(" ".join(JUDGE_HOSTED.split()), "")
+        self.assertNotIn("AFC", without_hosted.replace("African Free Fire Community", ""))
+
+    def test_code_endpoint_answers_the_message(self):
+        judge = add_judge(self.edition, name="Ada")
+        made = self.admin.post(f"{self.base}judges/{judge.pk}/code/").json()
+        self.assertIn(made["code"], made["message"])
+        self.assertIn(made["link"], made["message"])
+        self.assertEqual(self.admin.get(f"{self.base}judges/{judge.pk}/code/").json()["message"], made["message"])
+
+    def test_judge_emails_queue_and_send(self):
+        ada = add_judge(self.edition, name="Ada", email="ada@example.com")
+        with inline_judge_sender():
+            answer = self.admin.post(f"{self.base}emails/", {"judge_ids": [ada.pk]}, format="json")
+        self.assertEqual(answer.status_code, 200, answer.content)
+        self.assertEqual(answer.json(), {"queued": 1, "no_email": 0, "not_active": 0, "already_sending": 0})
+        [mail] = outbox.drain()
+        self.assertEqual(mail["to"], "ada@example.com")
+        code = KolJudgeCode.objects.get(judge=ada, revoked_at__isnull=True)
+        from .kol_nominations import unseal_code
+
+        self.assertIn(unseal_code(code.code_sealed), mail["body"])
+        row = KolEmail.objects.get(judge=ada)
+        self.assertEqual((row.kind, row.status, row.creator_id), (KolEmail.JUDGE_CODE, KolEmail.SENT, None))
+        body = self.admin.get(self.base).json()
+        self.assertEqual(body["judges"][0]["last_email"]["status"], KolEmail.SENT)
+        # A second send keeps the same code (an emailed code is not replaced behind the judge's back).
+        with inline_judge_sender():
+            self.admin.post(f"{self.base}emails/", {"judge_ids": [ada.pk]}, format="json")
+        self.assertEqual(KolJudgeCode.objects.filter(judge=ada).count(), 1)
+
+    def test_judge_without_email_not_queued(self):
+        nobody = add_judge(self.edition, name="No Mail")
+        off = add_judge(self.edition, name="Off", email="off@example.com", active=False)
+        with inline_judge_sender():
+            answer = self.admin.post(f"{self.base}emails/", {"judge_ids": [nobody.pk, off.pk]}, format="json")
+        self.assertEqual(answer.json(), {"queued": 0, "no_email": 1, "not_active": 1, "already_sending": 0})
+        self.assertEqual(outbox.drain(), [])
+        self.assertFalse(KolEmail.objects.exists())
+        for bad in ({}, {"judge_ids": []}, {"judge_ids": [True]}, {"judge_ids": "1"}):
+            self.assertEqual(self.admin.post(f"{self.base}emails/", bad, format="json").json()["code"],
+                             "kol_judging_bad_judge_ids")
+
+    def test_email_after_code_revoked_fails_cleanly(self):
+        ada = add_judge(self.edition, name="Ada", email="ada@example.com")
+        new_judge_code(ada)
+        row = KolEmail.objects.create(judge=ada, kind=KolEmail.JUDGE_CODE, to_address=ada.email)
+        KolJudgeCode.objects.filter(judge=ada).update(revoked_at=timezone.now())
+        kol_emails.send_code_emails([row.pk], sleep=lambda s: None)
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.error), (KolEmail.FAILED, "kol_code_gone"))
+        self.assertEqual(outbox.drain(), [])
+
+    def test_creators_code_emails_untouched(self):
+        """The creators' sender still sends a creator's code (the widened sender keeps their path)."""
+        from .kol_nominations import ensure_round
+
+        ensure_round(self.edition, opens_at=timezone.now() - timedelta(hours=1),
+                     closes_at=timezone.now() + timedelta(days=1))
+        new_code(self.creators[0])
+        row = KolEmail.objects.create(creator=self.creators[0], kind=KolEmail.CODE, to_address="jokkie@example.com")
+        kol_emails.send_code_emails([row.pk], sleep=lambda s: None)
+        row.refresh_from_db()
+        self.assertEqual(row.status, KolEmail.SENT)
+        [mail] = outbox.drain()
+        self.assertIn("/nominate#", mail["body"])

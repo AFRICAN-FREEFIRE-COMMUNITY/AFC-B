@@ -778,8 +778,14 @@ def admin_judge(request, edition_slug, judge_id):
 
 
 def _code_answer(edition, judge, plain):
+    from .kol_messages import judge_message_for
+
+    round_ = KolJudgingRound.objects.filter(edition=edition).first()
     link = judge_link(edition, plain)
-    answer = Response({"code": plain, "link": link}, status=status.HTTP_200_OK)
+    answer = Response({
+        "code": plain, "link": link,
+        "message": judge_message_for(judge, plain, link, round_.closes_at if round_ else None, edition.title),
+    }, status=status.HTTP_200_OK)
     answer["Cache-Control"] = "no-store"
     return answer
 
@@ -788,7 +794,8 @@ def _code_answer(edition, judge, plain):
 def admin_judge_code(request, edition_slug, judge_id):
     """GET / POST polls/admin/kol-judging/<edition_slug>/judges/<judge_id>/code/
 
-    POST makes a NEW code for the judge (revoking the old one; their ranking stays) and answers {code, link, message}.
+    POST makes a NEW code for the judge (revoking the old one; their ranking stays) and answers {code, link, message}
+    (message: the copyable invitation, kol_messages.judge_message_for).
     GET reads the live code back from its sealed copy, same answer. Cache-Control: no-store, never logged. 404
     kol_code_not_found (no live code) / kol_code_unreadable / kol_judge_not_found; 400 kol_judging_judge_off (a judge
     switched off gets no code). Consumed by KolJudgesAdmin.tsx (kolJudgingAdminApi.newCode / readCode)."""
@@ -867,3 +874,44 @@ def admin_results_csv(request, edition_slug):
     answer["Content-Disposition"] = f'attachment; filename="kol-judging-{edition.slug}.csv"'
     answer["Cache-Control"] = "no-store"
     return answer
+
+
+@api_view(["POST"])
+def admin_judge_emails(request, edition_slug):
+    """POST polls/admin/kol-judging/<edition_slug>/emails/  {judge_ids: [int]}
+
+    Email each chosen judge their invitation, personal code and link (kol_emails, the creators' paced sender). Only
+    switched-on judges with an address are emailed; a judge with no live readable code gets one first; a judge whose
+    invitation is still on its way is not queued twice; a judge's live code is never replaced by sending again.
+    Answers at once {queued, no_email, not_active, already_sending}; the tab reads each judge's last_email. 400
+    kol_judging_bad_judge_ids. The owner sees a preview before any judge is emailed (design 6.4: a ship step).
+    Consumed by KolJudgesAdmin.tsx (kolJudgingAdminApi.sendEmails)."""
+    from .kol_emails import judges_queued_now, queue_judge_emails
+    from .models import KolJudge
+    from .views import _user_from_request
+
+    edition, refusal = _admin(request, edition_slug)
+    if refusal:
+        return refusal
+    data = request.data if isinstance(request.data, dict) else {}
+    raw = data.get("judge_ids")
+    bad = _refuse("Choose at least one judge.", "kol_judging_bad_judge_ids")
+    if not isinstance(raw, list) or not raw or not all(isinstance(v, int) and not isinstance(v, bool) for v in raw):
+        return bad
+    chosen = list(KolJudge.objects.filter(edition=edition, pk__in=set(raw)))
+    active = [judge for judge in chosen if judge.active]
+    with_address = [judge for judge in active if judge.email]
+    sending = judges_queued_now(judge.pk for judge in with_address)
+    ready = [judge for judge in with_address if judge.pk not in sending]
+    for judge in ready:
+        code = (KolJudgeCode.objects.filter(judge=judge, revoked_at__isnull=True)
+                .order_by("-created_at", "-code_id").first())
+        if code is None or not kol_nominations.unseal_code(code.code_sealed):
+            new_judge_code(judge)
+    queue_judge_emails(ready, _user_from_request(request))
+    return Response({
+        "queued": len(ready),
+        "no_email": len(active) - len(with_address),
+        "not_active": len(chosen) - len(active),
+        "already_sending": len(sending),
+    }, status=status.HTTP_200_OK)

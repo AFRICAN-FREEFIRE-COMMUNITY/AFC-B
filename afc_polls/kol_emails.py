@@ -1,12 +1,14 @@
 """
 afc_polls.kol_emails - emails to the KOL creators of a nomination round (owner, 27 Nov 2026).
 
-TWO KINDS (afc_polls.models.KolEmail.kind)
+THREE KINDS (afc_polls.models.KolEmail.kind)
     CODE  (#646: "add a mechanism to automatically send an email to the KOLs which we already have their mails ... send
           individually or ... selected ... or to send to all"): a creator's personal code, link and ready message,
           queued from the admin tab (kol_nominations.admin_emails) and sent on a background thread.
     PICKS (#648: "They should also be able to request to send their own votes to their mails"): a creator's own picks
           to the email they gave, sent at once from the ballot (kol_nominations.email_me).
+    JUDGE_CODE (#671, owner 11 Dec 2026): a KOL judge's invitation with their personal code and link, queued from the
+          Judges tab (kol_judging.admin_judge_emails) and sent by the same paced thread as the creators' codes.
 
 HOW CODE EMAILS GO OUT
     queue_code_emails writes one QUEUED KolEmail per creator and starts ONE daemon thread for the batch, exactly as
@@ -59,13 +61,22 @@ def _send(to_address, subject, html_body, language):
                            from_name=FROM_NAME))
 
 
+def _queued(owner_ids, *, owner_field, kind):
+    return set(
+        KolEmail.objects.filter(**{f"{owner_field}__in": list(owner_ids)}, kind=kind, status=KolEmail.QUEUED,
+                                queued_at__gt=timezone.now() - STALE_AFTER)
+        .values_list(owner_field, flat=True)
+    )
+
+
 def queued_now(creator_ids):
     """The creators among `creator_ids` with a CODE email still on its way (queued, not stale)."""
-    return set(
-        KolEmail.objects.filter(creator_id__in=list(creator_ids), kind=KolEmail.CODE, status=KolEmail.QUEUED,
-                                queued_at__gt=timezone.now() - STALE_AFTER)
-        .values_list("creator_id", flat=True)
-    )
+    return _queued(creator_ids, owner_field="creator_id", kind=KolEmail.CODE)
+
+
+def judges_queued_now(judge_ids):
+    """The judges among `judge_ids` with an invitation still on its way (queued, not stale), #671."""
+    return _queued(judge_ids, owner_field="judge_id", kind=KolEmail.JUDGE_CODE)
 
 
 def queue_code_emails(creators, admin_user):
@@ -73,6 +84,17 @@ def queue_code_emails(creators, admin_user):
     kol_nominations.admin_emails, saw to that) and start the sender. Returns the KolEmail rows."""
     rows = [KolEmail.objects.create(creator=creator, kind=KolEmail.CODE, to_address=creator.email,
                                     sent_by=admin_user) for creator in creators]
+    ids = [row.pk for row in rows]
+    if ids:
+        start_sender(ids)
+    return rows
+
+
+def queue_judge_emails(judges, admin_user):
+    """Queue a JUDGE_CODE invitation to each of `judges` (#671; each has an address and a live readable code: the
+    caller, kol_judging.admin_judge_emails, saw to that) and start the same paced sender. Returns the KolEmail rows."""
+    rows = [KolEmail.objects.create(judge=judge, kind=KolEmail.JUDGE_CODE, to_address=judge.email,
+                                    sent_by=admin_user) for judge in judges]
     ids = [row.pk for row in rows]
     if ids:
         start_sender(ids)
@@ -104,38 +126,27 @@ def _finish(row, ok, error=""):
 
 
 def send_code_emails(email_ids, *, sleep=None, send=None):
-    """Send the QUEUED code emails `email_ids`, paced and retried; each row ends SENT or FAILED (with a code).
-    Returns (sent, failed). `sleep` and `send` are for the tests."""
-    from .kol_messages import code_email
-    from .kol_nominations import ballot_link, unseal_code
-    from .models import KolNominationRound
-
+    """Send the QUEUED code emails `email_ids` (a creator's code, or a judge's invitation: #671), paced and retried;
+    each row ends SENT or FAILED (with a code). Returns (sent, failed). `sleep` and `send` are for the tests."""
     sleep = sleep or time.sleep
     send = send or _send
     pace, waits = _pace()
     sent = failed = 0
     rows = list(KolEmail.objects.filter(pk__in=list(email_ids), status=KolEmail.QUEUED)
-                .select_related("creator", "creator__edition").order_by("email_id"))
+                .select_related("creator", "creator__edition", "judge", "judge__edition").order_by("email_id"))
     for i, row in enumerate(rows):
         if i:
             sleep(pace)
-        creator = row.creator
-        code = (KolVoterCode.objects.filter(creator=creator, revoked_at__isnull=True)
-                .order_by("-created_at", "-code_id").first())
-        plain = unseal_code(code.code_sealed) if code is not None else ""
-        if not creator.active or not plain:
-            _finish(row, False, "kol_code_gone")    # switched off, or the code was revoked since it was queued
-            failed += 1
-            continue
-        round_ = KolNominationRound.objects.filter(edition=creator.edition).first()
+        build = _judge_invitation if row.kind == KolEmail.JUDGE_CODE else _creator_code_email
         try:
-            subject, body, language = code_email(creator, plain, ballot_link(creator.edition, plain),
-                                                 round_.closes_at if round_ is not None else None,
-                                                 creator.edition.title)
+            built = build(row)
         except Exception:
-            _finish(row, False, "kol_email_build_failed")
+            built = "kol_email_build_failed"
+        if isinstance(built, str):
+            _finish(row, False, built)
             failed += 1
             continue
+        subject, body, language = built
         ok = False
         for wait in (0,) + waits:
             if wait:
@@ -151,6 +162,43 @@ def send_code_emails(email_ids, *, sleep=None, send=None):
         failed += (not ok)
     print(f"KOL CODE EMAILS: {sent} sent, {failed} failed of {len(rows)}", flush=True)
     return sent, failed
+
+
+def _creator_code_email(row):
+    """(subject, html, language) of a creator's code email, or the refusal code: kol_code_gone when they were
+    switched off or their code was revoked since it was queued (a replaced code is never sent)."""
+    from .kol_messages import code_email
+    from .kol_nominations import ballot_link, unseal_code
+    from .models import KolNominationRound
+
+    creator = row.creator
+    code = (KolVoterCode.objects.filter(creator=creator, revoked_at__isnull=True)
+            .order_by("-created_at", "-code_id").first())
+    plain = unseal_code(code.code_sealed) if code is not None else ""
+    if not creator.active or not plain:
+        return "kol_code_gone"
+    round_ = KolNominationRound.objects.filter(edition=creator.edition).first()
+    return code_email(creator, plain, ballot_link(creator.edition, plain),
+                      round_.closes_at if round_ is not None else None, creator.edition.title)
+
+
+def _judge_invitation(row):
+    """(subject, html, "en") of a judge's invitation (#671), read with the judge's live code at send time, or
+    kol_code_gone (switched off, or the code was revoked since it was queued)."""
+    from .kol_judging import judge_link
+    from .kol_messages import judge_code_email
+    from .kol_nominations import unseal_code
+    from .models import KolJudgeCode, KolJudgingRound
+
+    judge = row.judge
+    code = (KolJudgeCode.objects.filter(judge=judge, revoked_at__isnull=True)
+            .order_by("-created_at", "-code_id").first())
+    plain = unseal_code(code.code_sealed) if code is not None else ""
+    if not judge.active or not plain:
+        return "kol_code_gone"
+    round_ = KolJudgingRound.objects.filter(edition=judge.edition).first()
+    return judge_code_email(judge, plain, judge_link(judge.edition, plain),
+                            round_.closes_at if round_ is not None else None, judge.edition.title)
 
 
 def picks_limited(creator):

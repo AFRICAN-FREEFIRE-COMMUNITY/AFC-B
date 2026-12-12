@@ -68,6 +68,8 @@ urlpatterns = [
          name="polls_admin_kol_judging_judge"),                                                 # PATCH
     path("admin/kol-judging/<slug:edition_slug>/judges/<int:judge_id>/code/", kol_judging.admin_judge_code,
          name="polls_admin_kol_judging_code"),                                                  # GET, POST
+    path("admin/kol-judging/<slug:edition_slug>/emails/", kol_judging.admin_judge_emails,
+         name="polls_admin_kol_judging_emails"),                                                # POST
     path("admin/kol-judging/<slug:edition_slug>/results.csv", kol_judging.admin_results_csv,
          name="polls_admin_kol_judging_csv"),                                                   # GET
     path("admin/editions/", views.admin_editions, name="polls_admin_editions"),        # GET, POST
