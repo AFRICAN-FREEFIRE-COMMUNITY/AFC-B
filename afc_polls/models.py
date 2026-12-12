@@ -1296,6 +1296,10 @@ class KolNominationRound(models.Model):
         return self.OPEN
 
 
+# Where KolCreator.photo files live under MEDIA_ROOT (one folder, so nginx's media rules and a backup read it whole).
+KOL_PHOTO_DIR = "kol/creators/"
+
+
 class KolCreator(models.Model):
     """A candidate of the round. Two origins:
 
@@ -1343,6 +1347,12 @@ class KolCreator(models.Model):
     # from `active` (which takes them out as a voter AND as a nominee, but leaves a ballot already saved counting). Off:
     # their ballot stays saved and visible to admins, but leaves the tally, "Have nominated" and Garena's live page.
     ballot_counts = models.BooleanField(default=True)
+    # #671 follow-up (owner, 12 Dec 2026: "build everything else left"; the judges' design had left faces out for
+    # time): ONE picture of the creator, shown beside their name on the judges' ballot and the admin Judges tab. It
+    # belongs to the creator, never to a nominee, so a creator nominated in three awards is uploaded once and every
+    # award shows the same face. Written only by kol_nominations.admin_creator_photo (bytes decoded, re-encoded to
+    # JPEG, opaque name: R70 / R87); read only through kol_nominations.creator_photo_url.
+    photo = models.ImageField(upload_to=KOL_PHOTO_DIR, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

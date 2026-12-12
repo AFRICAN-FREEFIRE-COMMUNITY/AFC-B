@@ -272,7 +272,7 @@ def _awards_done(ranks_by_question):
 def ballot_payload(round_, judge):
     """{round, me, awards, ranks, points, saved_at, complete, awards_done} for `judge`.
 
-    Shown to the judge: their own name and ranking, the awards and their nominees (name and TikTok handle,
+    Shown to the judge: their own name and ranking, the awards and their nominees (name, TikTok handle and photo,
     alphabetical: the page's "not ranked yet" order, so the admin's order never reads as a ranking). Never another
     judge, a count, the fans' vote or the numbers (design 6.2: the panel is blind)."""
     questions = list(round_.poll.questions.order_by("order"))
@@ -291,7 +291,8 @@ def ballot_payload(round_, judge):
                 "question_id": question.question_id, "name": question.prompt, "key": award_key(question),
                 "nominees": [
                     {"nominee_id": nominee.nominee_id, "name": nominee.creator.name,
-                     "handle": nominee.creator.tiktok_handle}
+                     "handle": nominee.creator.tiktok_handle,
+                     "photo": kol_nominations.creator_photo_url(nominee.creator)}
                     for nominee in sorted(nominees.get(question.question_id, []),
                                           key=lambda row: (row.creator.name.lower(), row.nominee_id))
                 ],
@@ -568,7 +569,9 @@ def _admin_payload(edition):
         awards = [
             {"question_id": question.question_id, "name": question.prompt, "key": award_key(question),
              "nominees": [{"nominee_id": n.nominee_id, "creator_id": n.creator_id, "name": n.creator.name,
-                           "handle": n.creator.tiktok_handle} for n in nominees.get(question.question_id, [])]}
+                           "handle": n.creator.tiktok_handle,
+                           "photo": kol_nominations.creator_photo_url(n.creator)}
+                          for n in nominees.get(question.question_id, [])]}
             for question in round_.poll.questions.order_by("order")
         ]
 
