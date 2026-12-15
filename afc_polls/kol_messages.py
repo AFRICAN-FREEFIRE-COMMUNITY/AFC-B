@@ -500,7 +500,7 @@ JUDGE_TEMPLATE = (
     "Hi {name}, this is your official invitation to judge the {title}, Garena's own official awards ceremony for "
     "Free Fire creators. It is not a third-party award.\n"
     "In each of the six awards, rank all five nominees from 1st to 5th: 1st is worth 5 points, 2nd 4, 3rd 3, 4th 2 "
-    "and 5th 1. Your ranking counts once all six awards are fully ranked.\n"
+    "and 5th 1. Every place you fill counts, so please rank all six awards.\n"
     "Open your personal ranking here: {link}\n"
     "Your code: {code}\n"
     "{private} {until}"
@@ -527,7 +527,7 @@ JUDGE_TEXT = {
     "rules": [
         "In each of the six awards, rank all five nominees from 1st to 5th.",
         "1st is worth 5 points, 2nd 4, 3rd 3, 4th 2 and 5th 1.",
-        "Your ranking counts once all six awards are fully ranked.",
+        "Every place you fill counts, so please rank all six awards.",
     ],
     "private_title": "Keep it to yourself",
 }

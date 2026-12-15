@@ -7,7 +7,8 @@ WHAT IS WORTH TESTING HERE
   1. THE JUDGES' POLL IS INVISIBLE TO EVERY PUBLIC DOOR, like the creators' poll: a DRAFT with no edition.
   2. FIVE NOMINEES PER AWARD, locked once judging opens, and the round cannot open until all six awards have five.
   3. A JUDGE'S CODE OPENS ONLY A JUDGE'S BALLOT, and a creator's code never opens it (and the reverse).
-  4. A RANKING COUNTS ONLY WHEN ALL SIX AWARDS ARE FULLY RANKED; points 5 / 4 / 3 / 2 / 1; panel score out of 30.
+  4. EVERY PICK COUNTS, from an unfinished ballot too (owner, 15 Dec 2026, #674: "it should use what was picked");
+     points 5 / 4 / 3 / 2 / 1; panel score out of 30, over the judges who ranked in THAT award.
   5. BLIND: a judge's payload never names another judge or holds a count.
 
 Run (memory reference_backend_tests_in_worktree):
@@ -470,13 +471,58 @@ class KolJudgingResultsTests(TestCase):
         self.assertEqual(rows[ids[2]]["average_place"], 3.0)
         self.assertEqual({row["place"] for row in rows.values()}, {1})          # all five share 1st place
 
-    def test_partial_ballot_does_not_count(self):
+    def save_picks(self, judge, picks):
+        """Save exactly `picks` ({question: [nominee_id, ...]}) as `judge`'s ballot, the rest left empty."""
+        client = APIClient()
+        judge_door(client, self.edition, new_judge_code(judge))
+        answer = judge_save(client, self.edition, {str(question.pk): ids for question, ids in picks.items()})
+        self.assertEqual(answer.status_code, 200, answer.content)
+
+    def test_unfinished_ballot_counts_for_what_was_picked(self):
+        """#674: the awards a judge ranked count, and the award they left empty is scored over the other judges."""
         full, partial = add_judge(self.edition, name="Full"), add_judge(self.edition, name="Half")
         ranked_by(self.round, self.edition, full)
         ranked_by(self.round, self.edition, partial, awards=5)
-        self.assertEqual(counted_judge_keys(self.round), {judge_key(self.round, full)})
-        top = max(self.award()["nominees"], key=lambda row: row["points"])
-        self.assertEqual(top["points"], 5)
+        self.assertEqual(counted_judge_keys(self.round),
+                         {judge_key(self.round, full), judge_key(self.round, partial)})
+        self.assertEqual(self.award()["judges"], 2)
+        self.assertEqual(self.award()["nominees"][0]["points"], 10)
+        self.assertEqual(self.award()["nominees"][0]["panel_score"], 30.0)
+        empty = self.award(self.round.poll.questions.order_by("order").last())
+        self.assertEqual(empty["judges"], 1)                              # 5 of 5 points, never 5 of 10
+        self.assertEqual(empty["nominees"][0]["points"], 5)
+        self.assertEqual(empty["nominees"][0]["panel_score"], 30.0)
+
+    def test_unfinished_award_gives_points_only_to_the_picked(self):
+        full, partial = add_judge(self.edition, name="Full"), add_judge(self.edition, name="Half")
+        ids = nominee_ids(self.round, self.first_award)
+        ranked_by(self.round, self.edition, full)
+        self.save_picks(partial, {self.first_award: [ids[2], ids[0]]})
+        rows = {row["nominee_id"]: row for row in self.award()["nominees"]}
+        self.assertEqual([rows[nominee_id]["points"] for nominee_id in ids], [9, 4, 8, 2, 1])
+        self.assertEqual([rows[nominee_id]["panel_score"] for nominee_id in ids], [27.0, 12.0, 24.0, 6.0, 3.0])
+        self.assertEqual([rows[nominee_id]["firsts"] for nominee_id in ids], [1, 0, 1, 0, 0])
+        # the average is over the judges who placed them: a nominee left out was given no place
+        self.assertEqual([rows[nominee_id]["average_place"] for nominee_id in ids], [1.5, 2.0, 2.0, 4.0, 5.0])
+
+    def test_unfinished_ballot_in_the_admin_tab_and_the_csv(self):
+        admin = client_for(make_user("koljudgehalf", role="admin"))
+        partial, empty = add_judge(self.edition, name="Half"), add_judge(self.edition, name="Nothing")
+        ids = nominee_ids(self.round, self.first_award)
+        self.save_picks(partial, {self.first_award: ids[:2]})
+        self.save_picks(empty, {})
+        base = f"/polls/admin/kol-judging/{self.edition.slug}/"
+        body = admin.get(base).json()
+        rows = {row["name"]: row for row in body["judges"]}
+        self.assertEqual((rows["Half"]["counts"], rows["Half"]["awards_done"]), (True, 0))
+        self.assertFalse(rows["Nothing"]["counts"])                       # opened and saved, picked nobody
+        self.assertEqual(body["counted"], 1)
+        sheet = list(csv.reader(io.StringIO(admin.get(f"{base}results.csv").content.decode("utf-8-sig"))))
+        self.assertEqual(sheet[0][-1], "judges_counted")
+        self.assertEqual(sheet[1][-1], "1")                               # the award they ranked in
+        self.assertEqual(sheet[6][-1], "0")                               # the next award: nobody ranked in it
+        blank = sheet.index([])
+        self.assertEqual([row[-1] for row in sheet[blank + 2:]], ["yes"] + ["no"] * 5)
 
     def test_switched_off_judge_leaves_results_and_cookie(self):
         admin = client_for(make_user("koljudgeboss", role="admin"))
@@ -709,7 +755,7 @@ class KolJudgeInvitationTests(TestCase):
         text = judge_message_for(judge, "KOL-AAAA-BBBB", "https://x.test/awards/kol-2026/judge#KOL-AAAA-BBBB",
                                  self.closes, self.edition.title)
         for word in ("Hi Ada", "official invitation to judge", "Garena KOL Awards 2026", "not a third-party award",
-                     "all five nominees", "5 points", "all six awards", "KOL-AAAA-BBBB",
+                     "all five nominees", "5 points", "Every place you fill counts", "KOL-AAAA-BBBB",
                      "https://x.test/awards/kol-2026/judge#KOL-AAAA-BBBB", "13 December 2026, 22:59 (UTC)",
                      "yours alone", "private"):
             self.assertIn(word, text)
