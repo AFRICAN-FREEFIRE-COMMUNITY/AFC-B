@@ -18,6 +18,12 @@ At release time `node ~/.claude/skills/versioning/scripts/release.mjs next` prin
 rename `## Unreleased` to it, merge, then tag the merge commit. A version tag pushed with the wrong
 number is blocked before the push.
 
+## v7.35.0 - 2026-12-15
+
+### Changed
+
+- KOL judges' scores (#674): every place a judge fills now counts, from an unfinished ballot too. Before, a ballot counted only when all six awards were fully ranked. Each award is scored over the judges who ranked in it, and a nominee a judge left out gets no points from that judge. The results carry that number (new `judges` on each award, new `judges_counted` column at the end of results.csv), and the judge's invitation says so.
+
 ## v7.34.0 - 2026-12-13
 
 ### Added

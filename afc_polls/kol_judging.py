@@ -57,8 +57,8 @@ from .models import (
 # 1st place is worth 5 points down to 1 for 5th (owner's pick "C", 11 Dec 2026).
 POINTS = (5, 4, 3, 2, 1)
 NOMINEES_PER_AWARD = len(POINTS)
-# The panel's share of each winner's score in Garena's process (numbers 40, fans 30, panel 30). A nominee every
-# counted judge put first scores the whole share (design call 1); one number if Garena counts it another way.
+# The panel's share of each winner's score in Garena's process (numbers 40, fans 30, panel 30). A nominee put first by
+# every judge who ranked in the award scores the whole share; one number if Garena counts it another way.
 PANEL_SHARE = 30
 
 
@@ -303,7 +303,7 @@ def ballot_payload(round_, judge):
         # What each place is worth (1st first), so the page shows "5 points" from this one copy, never its own.
         "points": list(POINTS),
         "saved_at": response.submitted_at if response is not None else None,
-        # Design call 2: a ranking counts only when every award has all five placed.
+        # Progress only: every place a judge fills counts, complete or not (counted_judge_keys).
         "complete": bool(questions) and done == len(questions),
         "awards_done": done,
     }
@@ -478,50 +478,57 @@ def _save(request, round_, code):
     return Response(ballot_payload(round_, code.judge), status=status.HTTP_200_OK)
 
 
-# RESULTS (design 6.3). Read at the moment of asking, never stored: a judge switched off, or a ranking left half
-# done, simply does not count, and no flag can drift from the rankings.
-def counted_judge_keys(round_):
-    """The respondent keys of the rankings that COUNT: an active judge of this edition whose saved ranking has every
-    nominee placed in every award (design call 2)."""
-    total = round_.poll.questions.count()
-    if not total:
-        return set()
+# RESULTS (design 6.3). Read at the moment of asking, never stored: a judge switched off simply does not count, and no
+# flag can drift from the rankings.
+# EVERY PICK COUNTS, from an unfinished ballot too (owner, 15 Dec 2026, inbox #674: "it should use what was picked").
+# This replaced design call 2 (a ballot counted only with all six awards fully ranked), which threw away a judge's real
+# picks. The unit is one judge in ONE AWARD: an award is scored over the judges who placed somebody in it, so an award a
+# judge left empty costs its nominees nothing, and a nominee left out of an award they did rank gets no points there.
+def _counted_rankings(round_):
+    """{respondent_key: {question_id: [nominee_id, ...]}}: every pick that COUNTS, i.e. what an ACTIVE judge of this
+    edition placed. A judge who saved nothing is not in it, nor is an award they left empty."""
     from .models import KolJudge
 
-    keys = {judge_key(round_, judge) for judge in KolJudge.objects.filter(edition_id=round_.edition_id, active=True)}
-    stored = _ranks_by_key(round_, keys)
-    return {key for key, awards in stored.items() if _awards_done(awards) == total}
+    return _ranks_by_key(round_, {
+        judge_key(round_, judge) for judge in KolJudge.objects.filter(edition_id=round_.edition_id, active=True)})
+
+
+def counted_judge_keys(round_):
+    """The respondent keys of the judges whose picks count: active, with at least one nominee placed (#674)."""
+    return set(_counted_rankings(round_))
 
 
 def results(round_):
-    """[{question_id, name, key, nominees: [...]}] one per award in order. Each nominee: {nominee_id, creator_id,
-    name, handle, points, firsts, average_place, panel_score, place}, sorted by points, then firsts, then name.
+    """[{question_id, name, key, judges, nominees: [...]}] one per award in order. judges: how many judges placed at
+    least one nominee in THIS award. Each nominee: {nominee_id, creator_id, name, handle, points, firsts,
+    average_place, panel_score, place}, sorted by points, then firsts, then name.
 
-    points: POINTS[place - 1] summed over the counted rankings. panel_score: points / (5 x counted judges) x PANEL_SHARE
-    (a nominee every counted judge put first scores the whole 30), 0 with no counted judge. average_place: None with no
-    counted judge. place: by points only, so equal points share a place (design: ties shown as ties, no tie-break
-    invented; Garena's rule sends a tie to the panel, then the numbers). Read by the admin tab and the CSV only."""
-    counted = counted_judge_keys(round_)
-    stored = _ranks_by_key(round_, counted)
-    judges = len(counted)
-    best = POINTS[0] * judges
+    points: POINTS[place - 1] summed over the judges who placed them. panel_score: points / (5 x judges) x PANEL_SHARE
+    (a nominee put first by every judge of the award scores the whole 30), 0 with no judge. average_place: over the
+    judges who placed them, None when nobody did. place: by points only, so equal points share a place (design: ties
+    shown as ties, no tie-break invented; Garena's rule sends a tie to the panel, then the numbers). Read by the admin
+    tab and the CSV only."""
+    counted = _counted_rankings(round_).values()
     out = []
     for question in round_.poll.questions.order_by("order"):
+        rankings = [awards[question.question_id] for awards in counted if awards.get(question.question_id)]
+        judges = len(rankings)
+        best = POINTS[0] * judges
         rows = []
         for nominee in KolNominee.objects.filter(round=round_, question=question).select_related("creator"):
-            places = [stored[key][question.question_id].index(nominee.nominee_id) + 1 for key in counted]
+            places = [ids.index(nominee.nominee_id) + 1 for ids in rankings if nominee.nominee_id in ids]
             points = sum(POINTS[place - 1] for place in places)
             rows.append({
                 "nominee_id": nominee.nominee_id, "creator_id": nominee.creator_id, "name": nominee.creator.name,
                 "handle": nominee.creator.tiktok_handle, "points": points, "firsts": places.count(1),
-                "average_place": round(sum(places) / judges, 2) if judges else None,
+                "average_place": round(sum(places) / len(places), 2) if places else None,
                 "panel_score": round(points / best * PANEL_SHARE, 2) if best else 0,
             })
         rows.sort(key=lambda row: (-row["points"], -row["firsts"], row["name"].lower()))
         for index, row in enumerate(rows):
             row["place"] = rows[index - 1]["place"] if index and row["points"] == rows[index - 1]["points"] else index + 1
         out.append({"question_id": question.question_id, "name": question.prompt, "key": award_key(question),
-                    "nominees": rows})
+                    "judges": judges, "nominees": rows})
     return out
 
 
@@ -834,8 +841,9 @@ def _cell(value):
 @api_view(["GET"])
 def admin_results_csv(request, edition_slug):
     """GET polls/admin/kol-judging/<edition_slug>/results.csv -> text/csv attachment (Garena's sign-off file). First
-    block: per award per nominee, place, points, firsts, average place, panel score out of 30. A blank row. Second
-    block: per judge with a saved ranking, per award, the five names in place order and whether it counts. 400
+    block: per award per nominee, place, points, firsts, average place, panel score out of 30, and how many judges
+    the award is scored over. A blank row. Second block: per judge with a saved ranking, per award, the names in place
+    order and whether they count (yes: an active judge placed somebody in that award). 400
     kol_judging_missing before judging is set up. Consumed by KolJudgesAdmin.tsx (kolJudgingAdminApi.resultsCsv)."""
     import csv
     import io
@@ -853,12 +861,13 @@ def admin_results_csv(request, edition_slug):
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["award", "place", "name", "tiktok_handle", "points", "firsts", "average_place",
-                     f"panel_score_out_of_{PANEL_SHARE}"])
+                     f"panel_score_out_of_{PANEL_SHARE}", "judges_counted"])
     for award in results(round_):
         for row in award["nominees"]:
             writer.writerow([_cell(award["name"]), row["place"], _cell(row["name"]), _cell(row["handle"]),
                              row["points"], row["firsts"],
-                             "" if row["average_place"] is None else row["average_place"], row["panel_score"]])
+                             "" if row["average_place"] is None else row["average_place"], row["panel_score"],
+                             award["judges"]])
     writer.writerow([])
     writer.writerow(["judge", "award", "1st", "2nd", "3rd", "4th", "5th", "counts"])
     counted = counted_judge_keys(round_)
@@ -872,9 +881,10 @@ def admin_results_csv(request, edition_slug):
             continue
         for question in round_.poll.questions.order_by("order"):
             placed = [names.get(nid, "") for nid in stored[key].get(question.question_id, [])]
+            counts = "yes" if key in counted and placed else "no"
             placed += [""] * (NOMINEES_PER_AWARD - len(placed))
             writer.writerow([_cell(judge.name), _cell(question.prompt), *[_cell(name) for name in placed],
-                             "yes" if key in counted else "no"])
+                             counts])
     answer = HttpResponse("﻿" + buffer.getvalue(), content_type="text/csv; charset=utf-8")
     answer["Content-Disposition"] = f'attachment; filename="kol-judging-{edition.slug}.csv"'
     answer["Cache-Control"] = "no-store"
