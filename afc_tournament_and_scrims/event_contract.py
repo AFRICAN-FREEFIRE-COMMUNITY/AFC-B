@@ -435,6 +435,10 @@ EVENT_FIELDS = [
     # rankings or tiers; team-only results. Side effects on save: open_roster.sync_after_save.
     Field("open_roster", read=PUBLIC, write=ORGANIZER, clean=_clean_bool),
 
+    # ── team results only (inbox #684, owner 2026-12-23): score every map from team placement + team
+    # kills alone. A map may override it (Match.team_results_only); team_only.py decides per map.
+    Field("team_results_only", read=PUBLIC, write=ORGANIZER, clean=_clean_bool),
+
     # ── registration requirements ──
     Field("require_team_logo", read=PUBLIC, write=ORGANIZER, clean=_clean_bool),
     Field("require_esport_images", read=PUBLIC, write=ORGANIZER, clean=_clean_bool),

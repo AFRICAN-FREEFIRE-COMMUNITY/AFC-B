@@ -31,6 +31,9 @@ from afc_tournament_and_scrims import board as live_board, duplicate_game
 # Open-roster events (owner 2026-09-11): the save-time side effect and the one-team-per-player
 # check every roster door shares. See afc_tournament_and_scrims/open_roster.py.
 from afc_tournament_and_scrims import open_roster
+# Team-only results (inbox #684, owner 2026-12-23): the one rule for whether a map takes team totals
+# only, shared by every match payload and every result door. See team_only.py.
+from afc_tournament_and_scrims import team_only
 from afc_tournament_and_scrims.event_player_image import pic_for_event
 # Role history (owner 2026-08-04): resolves the in-game role FROZEN on a player's event roster row so
 # every result path can stamp TournamentPlayerMatchStats.role_at_match. That stamp is what lets the
@@ -5693,6 +5696,9 @@ def get_event_details(request):
                     # say "this one is a 3D room" before the organizer posts the id and password.
                     "room_is_3d": match.room_is_3d,
                     "room_details_released": (match.room_details_released_at is not None) and _has_room,
+                    # Team-only results (inbox #684): the resolved mode of this map, from the one rule in
+                    # team_only.py, so no screen works it out itself.
+                    **team_only.match_fields(match, event),
                     "stats": list(stats),
                 })
 
@@ -6293,6 +6299,9 @@ def get_event_details_not_logged_in(request):
                     # reason: it is not a credential.
                     "room_is_3d": match.room_is_3d,
                     "room_details_released": (match.room_details_released_at is not None) and _has_room,
+                    # Team-only results (inbox #684): the resolved mode of this map, from the one rule in
+                    # team_only.py, so no screen works it out itself.
+                    **team_only.match_fields(match, event),
                     "stats": list(stats),
                 })
 
@@ -14718,6 +14727,9 @@ def get_all_leaderboard_details_for_event(request):
                     "room_name": match.room_name,
                     "room_password": match.room_password,
                     "room_is_3d": match.room_is_3d,
+                    # Team-only results (inbox #684): the resolved mode of this map, from the one rule in
+                    # team_only.py, so no screen works it out itself.
+                    **team_only.match_fields(match, event),
                     "stats": list(match_stats),
                     "scoring_settings": match.scoring_settings or {},
                 })

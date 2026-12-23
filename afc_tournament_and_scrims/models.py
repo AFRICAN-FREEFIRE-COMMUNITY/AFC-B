@@ -412,6 +412,14 @@ class Event(models.Model):
     #       (result_writes.write_team_result_row accepts a team-level kills value).
     #   Declared once in event_contract.py (read PUBLIC, write ORGANIZER) like every other field.
     open_roster = models.BooleanField(default=False)
+    # ── TEAM RESULTS ONLY (inbox #684, owner 2026-12-23) ────────────────────────────────────
+    #   For events with no player metrics: every map is scored from each team's placement and
+    #   kills alone, with no player rows. Unlike open_roster it changes nothing about rosters and
+    #   still COUNTS for team rankings. A map can override it either way (Match.team_results_only).
+    #   The rule that combines the two (and open_roster) lives in team_only.py; never read this
+    #   column to decide a map's mode. Declared once in event_contract.py (read PUBLIC, write
+    #   ORGANIZER). Turning it on or off rewrites no stored result.
+    team_results_only = models.BooleanField(default=False)
     # ── Extra registration requirements (F3, owner 2026-06-19) ──────────────────────────────
     #   require_player_uid           -> every registering player (solo user, or each roster member
     #                                   of a team registration) must have their Free Fire UID set
@@ -1307,6 +1315,12 @@ class Match(models.Model):
     # same switch by somebody grepping for "3d".
     room_is_3d = models.BooleanField(default=False)
     result_inputted = models.BooleanField(default=False)
+    # ── TEAM-ONLY RESULTS, this map's own switch (inbox #684, owner 2026-12-23: "2 and 3") ───────
+    # None = follow the event (Event.team_results_only, or an open-roster event); True / False = this
+    # map's own choice, which wins in both directions. Never read directly: ask
+    # afc_tournament_and_scrims/team_only.py, which every reader and every result door shares.
+    # Written only by POST /events/set-match-team-only/ and the team results spreadsheet commit.
+    team_results_only = models.BooleanField(null=True, blank=True, default=None)
     upload_method = models.CharField(max_length=30, null=True, blank=True)
     scoring_settings = models.JSONField(default=default_scoring_settings, blank=True)
     match_map = models.CharField(
@@ -1647,6 +1661,14 @@ class TournamentTeamMatchStats(models.Model):
     played = models.BooleanField(default=True)
     penalty_points = models.IntegerField(default=0) # ✅ -
     bonus_points = models.IntegerField(default=0)   # ✅ +
+    # ── TEAM-ONLY RESULTS (inbox #684, owner 2026-12-23) ─────────────────────────────────────────
+    # True when this row's `kills` were typed (or uploaded from a team results spreadsheet) as ONE
+    # number for the team, rather than summed from player rows. Set only by
+    # result_writes.write_team_result_row on its team-level branch. The ROW carries it, not the map,
+    # so a later change of a map's or event's switch cannot make a recount misread it:
+    # views._recompute_team_kills_for_event and _fold_flagged_kills_into_saved_match keep `kills`
+    # as stored on such a row and only rescore it (a rebuild from player rows would zero it).
+    kills_typed_as_total = models.BooleanField(default=False)
 
     class Meta:
         # One stats row per (match, team). Without this a second row for the same team in a match

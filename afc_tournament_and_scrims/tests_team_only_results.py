@@ -1,0 +1,211 @@
+"""Team-only results (inbox #684, owner 2026-12-23): score a map from team placement + team kills alone.
+
+WHAT THE OWNER ASKED
+    "There should be a way to attribute scores to teams, especially for events that we can't get
+    metrics, let's just be able to upload only the results of teams, without having to add players."
+    Picked in the same session: a switch for the whole event AND a switch per map ("2 and 3").
+
+WHAT THIS FILE PINS
+    1. The one rule (afc_tournament_and_scrims/team_only.py): a map's own switch wins in both
+       directions, an unset map follows the event, and an open-roster event keeps its existing
+       team-only grid WITHOUT closing Capture / OCR / submissions (those refuse only on the new
+       switches).
+    2. Every match payload the screens read carries the resolved answer, so no screen works it out.
+    3. Flipping the event switch rewrites nothing already stored.
+
+Spec: WEBSITE/tasks/team-only-results-design-2026-12-23.md. Plan: tasks/plan-team-only-results-2026-12-23.md.
+Run: DB_PORT=3397 AFC_TEST_DB_NAME=test_afc_teamonly python manage.py test afc_tournament_and_scrims.tests_team_only_results
+"""
+import json
+from datetime import date, time, timedelta
+
+from django.test import Client, TestCase, override_settings
+
+from afc_auth.models import SessionToken, User, UserProfile
+from afc_team.models import Team
+from afc_tournament_and_scrims.models import (
+    Event,
+    Match,
+    StageGroups,
+    Stages,
+    TournamentPlayerMatchStats,
+    TournamentTeam,
+    TournamentTeamMatchStats,
+)
+
+
+def _user(username, role="player"):
+    u = User.objects.create(
+        username=username, email=f"{username}@x.com", full_name=username.title(),
+        role=role, password="x", country="Nigeria", uid=None,
+    )
+    UserProfile.objects.create(user=u)
+    return u, SessionToken.objects.create(user=u, token=f"tok_{username}").token
+
+
+@override_settings(GOOGLE_OAUTH_CLIENT_ID="gid", VENT_CLIENT_ID="", VENT_CLIENT_SECRET="")
+class TeamOnlyFixture(TestCase):
+    """One squad event, one battle royale group with two maps, two teams. Shared by every test class
+    in this file so the later tasks (write door, recounts, refusals) build on the same ground."""
+
+    def setUp(self):
+        self.admin, self.token = _user("teamonlyadmin", role="admin")
+        self.event = Event.objects.create(
+            event_name="Team Only Cup", slug="team-only-cup",
+            competition_type="tournament", participant_type="squad",
+            event_type="online", event_mode="single",
+            max_teams_or_players=16, number_of_stages=1,
+            start_date=date.today() + timedelta(days=1),
+            end_date=date.today() + timedelta(days=2),
+            registration_open_date=date.today() - timedelta(days=1),
+            registration_end_date=date.today(),
+            creator=self.admin,
+        )
+        self.stage = Stages.objects.create(
+            event=self.event, stage_name="Stage 1",
+            start_date=date.today() + timedelta(days=1),
+            end_date=date.today() + timedelta(days=2),
+            number_of_groups=1, stage_format="battle_royale",
+            teams_qualifying_from_stage=4,
+        )
+        self.group = StageGroups.objects.create(
+            stage=self.stage, group_name="Group 1",
+            playing_date=date.today() + timedelta(days=1),
+            playing_time=time(18, 0), teams_qualifying=4, match_count=2,
+        )
+        self.match = Match.objects.create(group=self.group, match_number=1, match_map="Bermuda")
+        self.match2 = Match.objects.create(group=self.group, match_number=2, match_map="Purgatory")
+        self.tt_a, self.player_a = self._competitor("ALPHA SQUAD")
+        self.tt_b, self.player_b = self._competitor("BRAVO SQUAD")
+
+    def _competitor(self, team_name):
+        owner, _ = _user(f"owner{team_name.replace(' ', '').lower()}")
+        team = Team.objects.create(
+            team_name=team_name, team_owner=owner, team_creator=owner,
+            country="Nigeria", join_settings="open",
+        )
+        return TournamentTeam.objects.create(event=self.event, team=team), owner
+
+    def post(self, path, body, token=None):
+        return Client().post(
+            path, data=json.dumps(body), content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token or self.token}",
+        )
+
+    def match_payloads(self, path):
+        resp = self.post(path, {"slug": self.event.slug})
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        payload = resp.json()
+        details = payload.get("event_details", payload)
+        out = {}
+        for stage in details.get("stages", []):
+            for group in stage.get("groups", []):
+                for m in group.get("matches", []):
+                    out[m["match_id"]] = m
+        return out
+
+
+# ── 1. the one rule ──────────────────────────────────────────────────────────────────────────────
+class TheRuleTests(TeamOnlyFixture):
+    def _source(self, own, event_on, open_roster=False):
+        from afc_tournament_and_scrims import team_only
+        self.event.team_results_only = event_on
+        self.event.open_roster = open_roster
+        self.match.team_results_only = own
+        return team_only.team_only_source(self.match, self.event)
+
+    def test_map_on_beats_event_off(self):
+        self.assertEqual(self._source(True, False), "map")
+
+    def test_map_off_beats_event_on(self):
+        self.assertIsNone(self._source(False, True))
+
+    def test_unset_follows_event(self):
+        self.assertEqual(self._source(None, True), "event")
+        self.assertIsNone(self._source(None, False))
+
+    def test_open_roster_is_team_only_but_keeps_doors_open(self):
+        from afc_tournament_and_scrims import team_only
+        self.assertEqual(self._source(None, False, open_roster=True), "open_roster")
+        self.assertTrue(team_only.is_team_only(self.match, self.event))
+        self.assertFalse(team_only.refuses_player_doors(self.match, self.event))
+
+    def test_only_the_new_switches_refuse_player_doors(self):
+        from afc_tournament_and_scrims import team_only
+        self._source(True, False)
+        self.assertTrue(team_only.refuses_player_doors(self.match, self.event))
+        self._source(None, True)
+        self.assertTrue(team_only.refuses_player_doors(self.match, self.event))
+        self._source(False, True, open_roster=True)
+        self.assertFalse(team_only.is_team_only(self.match, self.event))
+        self.assertFalse(team_only.refuses_player_doors(self.match, self.event))
+
+
+# ── 2. every payload the screens read carries the answer ─────────────────────────────────────────
+class PayloadTests(TeamOnlyFixture):
+    KEYS = ("team_results_only", "team_results_only_own", "team_results_only_source")
+
+    def setUp(self):
+        super().setUp()
+        Event.objects.filter(pk=self.event.pk).update(team_results_only=True)
+        Match.objects.filter(pk=self.match2.pk).update(team_results_only=False)
+
+    def _check(self, path):
+        rows = self.match_payloads(path)
+        first, second = rows[self.match.match_id], rows[self.match2.match_id]
+        for key in self.KEYS:
+            self.assertIn(key, first, f"{path} match payload lacks {key}")
+        self.assertEqual(
+            (first["team_results_only"], first["team_results_only_own"], first["team_results_only_source"]),
+            (True, None, "event"))
+        self.assertEqual(
+            (second["team_results_only"], second["team_results_only_own"], second["team_results_only_source"]),
+            (False, False, None))
+
+    def test_event_details_carries_resolved_fields(self):
+        self._check("/events/get-event-details/")
+
+    def test_public_event_details_agrees(self):
+        self._check("/events/get-event-details-not-logged-in/")
+
+    def test_event_contract_exposes_the_event_switch(self):
+        resp = self.post("/events/get-event-details/", {"slug": self.event.slug})
+        details = resp.json().get("event_details", resp.json())
+        self.assertIs(details.get("team_results_only"), True)
+
+
+# ── 3. flipping the switch rewrites nothing ──────────────────────────────────────────────────────
+class SwitchRewritesNothingTests(TeamOnlyFixture):
+    def test_switching_event_on_changes_no_stored_row(self):
+        ts = TournamentTeamMatchStats.objects.create(
+            match=self.match, tournament_team=self.tt_a, placement=2, kills=5,
+            placement_points=9, kill_points=5, total_points=14, played=True,
+        )
+        TournamentPlayerMatchStats.objects.create(team_stats=ts, player=self.player_a, kills=5, played=True)
+
+        def snapshot():
+            team = list(TournamentTeamMatchStats.objects.order_by("pk").values())
+            players = list(TournamentPlayerMatchStats.objects.order_by("pk").values())
+            return team, players
+
+        before = snapshot()
+        resp = self.post("/events/edit-event/", {"event_id": self.event.event_id, "team_results_only": True})
+        self.assertIn(resp.status_code, (200, 201), resp.content[:400])
+        self.event.refresh_from_db()
+        self.assertTrue(self.event.team_results_only)
+        self.assertEqual(snapshot(), before)
+
+
+class EveryMatchPayloadCarriesTheFieldsTests(TestCase):
+    """A fourth hand-built match payload must not be added without the team-only keys (the `played`
+    key drifted exactly this way, test_played_round_trip). Counts the LIVE lines of views.py, skipping
+    the commented-out old copies, so a comment cannot satisfy it (R47)."""
+
+    def test_every_match_payload_carries_the_fields(self):
+        from pathlib import Path
+        src = (Path(__file__).parent / "views.py").read_text(encoding="utf-8").splitlines()
+        live = [ln.strip() for ln in src if not ln.lstrip().startswith("#")]
+        payloads = sum(1 for ln in live if ln == '"match_number": match.match_number,')
+        carried = sum(1 for ln in live if ln == "**team_only.match_fields(match, event),")
+        self.assertGreaterEqual(payloads, 3)
+        self.assertEqual(carried, payloads)
