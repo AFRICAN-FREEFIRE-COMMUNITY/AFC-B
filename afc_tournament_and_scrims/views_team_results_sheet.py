@@ -11,7 +11,7 @@ ENDPOINTS
          -> the filled example .xlsx (invented teams, no event data). AUTH: any signed-in user.
     GET  events/team-sheet-template/?group_id=<id>
          -> the group's own .xlsx: its teams and its maps, empty cells to fill.
-    POST events/team-sheet-preview/   multipart {group_id, file}
+    POST events/team-sheet-preview/   multipart {group_id, file, picks (optional, as on commit)}
          -> 200 team_results_sheet.preview(): {ok, teams[], maps[], unknown_columns[], warnings[],
             group_teams[]}. Saves NOTHING.
     POST events/team-sheet-commit/    multipart {group_id, file, picks: '{"<sheet row>": <tournament_team_id>}'}
@@ -98,6 +98,20 @@ def _table_or_refusal(request):
         return None, Response({"message": exc.message, "code": exc.code}, status=400)
 
 
+def _picks_or_refusal(request):
+    """The hand picks for names that did not match: {"<sheet row>": tournament_team_id}. Optional on
+    preview (the dialog re-previews after each pick, so the server decides when the sheet is ready)
+    and on commit; absent means none."""
+    raw = request.data.get("picks") or "{}"
+    try:
+        picks = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(picks, dict):
+            raise ValueError
+    except (ValueError, TypeError):
+        return None, Response({"message": "picks must be an object of sheet row to team.", "code": "sheet_picks_invalid"}, status=400)
+    return picks, None
+
+
 @api_view(["GET"])
 def team_sheet_sample(request):
     _user, refusal = _user_or_refusal(request)
@@ -119,11 +133,14 @@ def team_sheet_preview(request):
     _user, group, event, refusal = _gate(request, request.data.get("group_id"))
     if refusal:
         return refusal
+    picks, refusal = _picks_or_refusal(request)
+    if refusal:
+        return refusal
     table, refusal = _table_or_refusal(request)
     if refusal:
         return refusal
     try:
-        return Response(sheet.preview(group, event, table), status=200)
+        return Response(sheet.preview(group, event, table, picks), status=200)
     except sheet.SheetError as exc:
         return Response({"message": exc.message, "code": exc.code}, status=400)
 
@@ -133,13 +150,9 @@ def team_sheet_commit(request):
     user, group, event, refusal = _gate(request, request.data.get("group_id"))
     if refusal:
         return refusal
-    raw = request.data.get("picks") or "{}"
-    try:
-        picks = json.loads(raw) if isinstance(raw, str) else raw
-        if not isinstance(picks, dict):
-            raise ValueError
-    except (ValueError, TypeError):
-        return Response({"message": "picks must be an object of sheet row to team.", "code": "sheet_picks_invalid"}, status=400)
+    picks, refusal = _picks_or_refusal(request)
+    if refusal:
+        return refusal
     table, refusal = _table_or_refusal(request)
     if refusal:
         return refusal

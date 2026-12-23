@@ -141,6 +141,25 @@ class PreviewTests(SheetFixture):
         self.assertEqual((first["status"], first["tournament_team_id"]), ("ambiguous", None))
         self.assertEqual(len(first["candidates"]), 2)
 
+    def test_preview_takes_picks(self):
+        # The dialog re-previews after each hand pick, so the server, not the screen, decides "ok".
+        out = self.preview([HEAD1, ["ALPHA SQUADD", 1, 7], ["BRAVO SQUAD", 2, 3]],
+                           extra={"picks": json.dumps({"2": self.tt_a.tournament_team_id})})
+        self.assertTrue(out["ok"], out)
+        self.assertEqual((out["teams"][0]["status"], out["teams"][0]["tournament_team_id"]),
+                         ("picked", self.tt_a.tournament_team_id))
+
+    def test_preview_flags_a_pick_that_doubles_a_team(self):
+        out = self.preview([HEAD1, ["ALPHA SQUADD", 1, 7], ["BRAVO SQUAD", 2, 3]],
+                           extra={"picks": json.dumps({"2": self.tt_b.tournament_team_id})})
+        self.assertFalse(out["ok"])
+        self.assertIn("sheet_team_twice", [e["code"] for e in out["teams"][0]["errors"]])
+
+    def test_preview_refuses_picks_that_are_not_an_object(self):
+        resp = self.upload("/events/team-sheet-preview/", xlsx_bytes([HEAD1, ["ALPHA SQUAD", 1, 7]]),
+                           extra={"picks": "[1]"})
+        self.assertEqual((resp.status_code, resp.json()["code"]), (400, "sheet_picks_invalid"))
+
     def test_preview_reports_unknown_map_column(self):
         out = self.preview([HEAD1 + ["MATCH 4 placement", "MATCH 4 kills"],
                             ["ALPHA SQUAD", 1, 7, 1, 1], ["BRAVO SQUAD", 2, 3, 2, 2]])
