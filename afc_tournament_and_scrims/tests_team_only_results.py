@@ -309,3 +309,67 @@ class WriteDoorTests(TeamOnlyFixture):
         typed, summed = self.team_row(self.match, self.tt_a), self.team_row(self.match2, self.tt_a)
         self.assertEqual((typed.kills, typed.total_points), (summed.kills, summed.total_points))
         self.assertEqual(typed.total_points, 8 + 6 * 2)
+
+
+# ── 5. recounts keep typed totals (plan Task 3) ──────────────────────────────────────────────────
+class RecountTests(TeamOnlyFixture):
+    """MAP 1 is entered as team totals; MAP 2 looks like a Capture upload (player rows). Every recount
+    the event can run must leave MAP 1's typed kills alone while still rebuilding MAP 2."""
+
+    def setUp(self):
+        super().setUp()
+        resp = self.post("/events/enter-team-match-result-manual/", {"match_id": self.match.match_id, "results": [
+            {"tournament_team_id": self.tt_a.tournament_team_id, "placement": 1, "played": True, "players": [], "kills": 7},
+            {"tournament_team_id": self.tt_b.tournament_team_id, "placement": 2, "played": True, "players": [], "kills": 3},
+        ]})
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        ts = TournamentTeamMatchStats.objects.create(
+            match=self.match2, tournament_team=self.tt_a, placement=2, kills=4,
+            placement_points=9, kill_points=8, total_points=17, played=True)
+        TournamentPlayerMatchStats.objects.create(team_stats=ts, player=self.player_a, kills=4, played=True)
+        TournamentTeamMatchStats.objects.create(
+            match=self.match2, tournament_team=self.tt_b, placement=1, kills=0,
+            placement_points=12, kill_points=0, total_points=12, played=True)
+
+    def typed(self):
+        row = TournamentTeamMatchStats.objects.get(match=self.match, tournament_team=self.tt_a)
+        return row.kills, row.kill_points, row.total_points
+
+    def test_recompute_keeps_typed_totals(self):
+        from afc_tournament_and_scrims.views import _recompute_team_kills_for_event
+        before = self.typed()
+        self.assertEqual(before, (7, 14, 26))
+        _recompute_team_kills_for_event(self.event)
+        self.assertEqual(self.typed(), before)
+        # ...while a player-built row is still rebuilt from its players.
+        self.assertEqual(
+            TournamentTeamMatchStats.objects.get(match=self.match2, tournament_team=self.tt_a).kills, 4)
+
+    def test_flag_toggle_keeps_typed_totals(self):
+        resp = Client().patch(
+            "/events/flagged-kills/set/",
+            data=json.dumps({"event_id": self.event.event_id, "count_flagged_kills": False}),
+            content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {self.token}")
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        self.assertEqual(self.typed(), (7, 14, 26))
+
+    def test_fold_adds_no_flag_on_top_of_a_typed_total(self):
+        """A typed total IS the team's whole kill count: a flag left over from an earlier Capture
+        upload of this map must not be added on top of it."""
+        from afc_tournament_and_scrims.models import MatchKillFlag
+        from afc_tournament_and_scrims.views import _fold_flagged_kills_into_saved_match
+        MatchKillFlag.objects.create(match=self.match, tournament_team=self.tt_a, uid="123",
+                                     name="ringer", kills=2, reason="not_on_roster", count_kills=True)
+        _fold_flagged_kills_into_saved_match(self.event, self.match)
+        self.assertEqual(self.typed(), (7, 14, 26))
+
+    def test_team_rankings_count_typed_rows(self):
+        """Spec 5.5: nothing to build, team rankings read the stored team row. Pinned so a later
+        change to the rankings cannot quietly drop typed maps."""
+        from afc_rankings import aggregation
+        play_day = date(2099, 5, 10)
+        Match.objects.filter(pk__in=[self.match.pk, self.match2.pk]).update(played_on=play_day)
+        Event.objects.filter(pk=self.event.pk).update(
+            event_status="completed", tournament_tier="tier_3", is_draft=False)
+        agg = aggregation.compute_team_monthly(self.tt_a.team, date(2099, 5, 1))
+        self.assertEqual(agg.total_kills, 7 + 4)

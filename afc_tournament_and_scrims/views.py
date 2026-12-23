@@ -26325,7 +26325,11 @@ def _recompute_team_kills_for_event(event):
     non-flag kill has a player row - which is true of the UPLOAD path it was written for. It is NOT
     safe after manual entry, where an unnamed slot ("kills: 8" with no user_id) contributes to the
     team total and deliberately creates no player row; rebuilding there would erase those kills.
-    Manual writers use _fold_flagged_kills_into_saved_match instead."""
+    Manual writers use _fold_flagged_kills_into_saved_match instead.
+
+    TYPED TOTALS ARE KEPT (inbox #684, 2026-12-23): a row stamped kills_typed_as_total (a team-level
+    kills number from the team-only grid or the team results spreadsheet) keeps its stored kills and
+    is only rescored. Pinned by tests_team_only_results.RecountTests."""
     from django.db.models import Sum
 
     counted_by_key, attr_kills, attr_placement = _flagged_kill_contributions(event)
@@ -26363,8 +26367,14 @@ def _recompute_team_kills_for_event(event):
     for ts in qs:
         key = (ts.match_id, ts.tournament_team_id)
         seen.add(key)
-        rostered = rostered_by_row.get(ts.team_stats_id) or 0
-        new_kills = rostered + counted_by_key.get(key, 0) + attr_kills.get(key, 0)
+        if ts.kills_typed_as_total:
+            # TEAM-ONLY RESULTS (inbox #684): this row's kills were typed or uploaded as the team's
+            # whole total, with no player rows to rebuild from. Keep them and only rescore, or every
+            # Capture upload elsewhere in the event and every flag toggle would reset them to 0.
+            new_kills = ts.kills or 0
+        else:
+            rostered = rostered_by_row.get(ts.team_stats_id) or 0
+            new_kills = rostered + counted_by_key.get(key, 0) + attr_kills.get(key, 0)
         pts = _score(ts.match, ts.placement, new_kills, ts.damage, ts.assists,
                      ts.bonus_points or 0, ts.penalty_points or 0, ts.played)
         updated += 1   # counts rows RECOMPUTED (the callers' team_rows_recomputed), written or not
@@ -26446,6 +26456,10 @@ def _fold_flagged_kills_into_saved_match(event, match):
 
     updated = 0
     for ts in TournamentTeamMatchStats.objects.filter(match=match):
+        if ts.kills_typed_as_total:
+            # A typed team total (inbox #684) is the team's WHOLE kill count for the map; a flag left
+            # over from an earlier Capture upload of this map must not be added on top of it.
+            continue
         key = (ts.match_id, ts.tournament_team_id)
         extra = counted_by_key.get(key, 0) + attr_kills.get(key, 0)
         if not extra:
