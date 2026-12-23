@@ -1,5 +1,6 @@
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
+from afc_tournament_and_scrims.team_only import TeamOnlyMap
 
 from django.db.models import Q  # org-scoped session filter in list_ocr_sessions
 
@@ -579,6 +580,9 @@ def commit_ocr_session(request, session_id):
             "skipped_rows": skipped_rows,
         })
 
+    except TeamOnlyMap as exc:
+        # Inbox #684: the map takes team totals only; say so with the code instead of a 500.
+        return Response({"message": exc.message, "code": exc.code}, status=400)
     except Exception:
         # A10: log the real exception server-side, return a GENERIC client message (no {exc}
         # interpolation -> avoids leaking internals / any secret into the response body).

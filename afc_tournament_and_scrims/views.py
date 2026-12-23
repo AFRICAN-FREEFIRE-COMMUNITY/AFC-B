@@ -17350,6 +17350,12 @@ def enter_team_match_result_manual(request):
     if event.participant_type == "solo":
         return Response({"message": "This endpoint is for TEAM events only.", "code": "endpoint_team_events"}, status=400)
 
+    # TEAM-ONLY MAP (inbox #684): a map the event or map switch made team-only takes team totals,
+    # never player rows. Refused before anything is deleted or written.
+    _team_only_body = team_only.players_refusal(match, event, results_payload)
+    if _team_only_body:
+        return Response(_team_only_body, status=400)
+
     # ---------------- SCORING ----------------
     scoring = match.scoring_settings or {}
 
@@ -18020,6 +18026,12 @@ def edit_match_result(request):
 
     if event.participant_type == "solo":
         return Response({"message": "This endpoint is for TEAM events only.", "code": "endpoint_team_events"}, status=400)
+
+    # TEAM-ONLY MAP (inbox #684): a map the event or map switch made team-only takes team totals,
+    # never player rows. Refused before anything is deleted or written.
+    _team_only_body = team_only.players_refusal(match, event, results_payload)
+    if _team_only_body:
+        return Response(_team_only_body, status=400)
 
     # ---------------- SCORING ----------------
     # Read through the shared writer's own helper, and BEFORE the destructive transaction below, so
@@ -21936,6 +21948,13 @@ def upload_team_match_result(request):
         if not _is_event_admin(admin) and not org_can_event(admin, "can_upload_results", event):
             return Response({"message": "Unauthorized.", "code": "upload_team_match_result_unauthorized"}, status=403)
 
+    # TEAM-ONLY MAP (inbox #684): Capture, the log file, OCR and captain submissions write PLAYER
+    # results, so a map switched to team results only (by its own switch or the event switch)
+    # refuses them. Open-roster events keep this door (team_only.refuses_player_doors).
+    _team_only_body = team_only.refusal(match, event)
+    if _team_only_body:
+        return Response(_team_only_body, status=400)
+
     if event.participant_type == "solo":
         return Response({"message": "This endpoint is for TEAM events only.", "code": "endpoint_team_events"}, status=400)
 
@@ -25348,6 +25367,13 @@ def upload_match_result_image(request):
     # owning org. Native (org=None) events stay admin-only.
     if not _is_event_admin(admin) and not org_can_event(admin, "can_upload_results", event):
         return Response({"message": "You do not have permission to manage results for this event.", "code": "not_permission_manage_results"}, status=403)
+
+    # TEAM-ONLY MAP (inbox #684): Capture, the log file, OCR and captain submissions write PLAYER
+    # results, so a map switched to team results only (by its own switch or the event switch)
+    # refuses them. Open-roster events keep this door (team_only.refuses_player_doors).
+    _team_only_body = team_only.refusal(match, event)
+    if _team_only_body:
+        return Response(_team_only_body, status=400)
 
     # -------- LEADERBOARD / SCORING --------
     leaderboard = match.leaderboard or Leaderboard.objects.filter(

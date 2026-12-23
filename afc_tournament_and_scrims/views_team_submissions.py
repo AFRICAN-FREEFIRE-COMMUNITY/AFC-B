@@ -398,6 +398,13 @@ def submit_team_map_result(request):
             {"message": "This event is not accepting result submissions from teams."},
             status=http.HTTP_403_FORBIDDEN)
 
+    # TEAM-ONLY MAP (inbox #684): a submission carries player rows; a map switched to team results
+    # only refuses it (team_only.refusal). Open-roster events are not affected.
+    from . import team_only
+    _team_only_body = team_only.refusal(match, event)
+    if _team_only_body:
+        return Response(_team_only_body, status=http.HTTP_400_BAD_REQUEST)
+
     team, reason = _team_for_submitter(user, match, event)
     if not team:
         return Response({"message": reason}, status=http.HTTP_403_FORBIDDEN)
@@ -664,6 +671,13 @@ def approve_team_map_submission(request, submission_id):
 
     if not _can_review(user, event):
         return Response({"message": "You do not have permission."}, status=http.HTTP_403_FORBIDDEN)
+
+    # TEAM-ONLY MAP (inbox #684): a submission carries player rows; a map switched to team results
+    # only refuses it (team_only.refusal). Open-roster events are not affected.
+    from . import team_only
+    _team_only_body = team_only.refusal(match, event)
+    if _team_only_body:
+        return Response(_team_only_body, status=http.HTTP_400_BAD_REQUEST)
 
     if submission.status not in ("pending", "rejected"):
         return Response(

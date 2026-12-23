@@ -84,3 +84,27 @@ def assert_player_doors_open(match, event):
     """Raise TeamOnlyMap when a door that writes PLAYER results must refuse this map."""
     if refuses_player_doors(match, event):
         raise TeamOnlyMap()
+
+
+def refusal(match, event):
+    """The 400 body a door that writes PLAYER results answers on this map, or None when it is open.
+    Doors: views.upload_team_match_result (Capture + log file), views.upload_match_result_image (OCR),
+    views_team_submissions (submit + approve). The OCR review commit raises TeamOnlyMap instead."""
+    if refuses_player_doors(match, event):
+        return {"message": TeamOnlyMap.message, "code": TeamOnlyMap.code}
+    return None
+
+
+def players_refusal(match, event, results_payload):
+    """Manual entry and edit post a whole map; on a map the new switches made team-only they may carry
+    team totals but not player rows. Returns the 400 body when a team still posts players."""
+    if not refuses_player_doors(match, event):
+        return None
+    for item in results_payload or []:
+        if isinstance(item, dict) and (item.get("players") or []):
+            return {
+                "message": ("This map is set to team results only. Enter each team's total kills "
+                            "instead of player kills, or switch the map back to player results."),
+                "code": "map_team_only_players",
+            }
+    return None

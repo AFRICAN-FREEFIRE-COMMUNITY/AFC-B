@@ -373,3 +373,122 @@ class RecountTests(TeamOnlyFixture):
             event_status="completed", tournament_tier="tier_3", is_draft=False)
         agg = aggregation.compute_team_monthly(self.tt_a.team, date(2099, 5, 1))
         self.assertEqual(agg.total_kills, 7 + 4)
+
+
+# ── 6. the map switch endpoint and the doors that refuse (plan Task 4) ───────────────────────────
+class MapSwitchTests(TeamOnlyFixture):
+    URL = "/events/set-match-team-only/"
+
+    def test_set_switch_round_trip(self):
+        for value, resolved in ((True, True), (False, False), (None, False)):
+            resp = self.post(self.URL, {"match_id": self.match.match_id, "team_results_only": value})
+            self.assertEqual(resp.status_code, 200, resp.content[:400])
+            self.assertEqual(resp.json()["team_results_only_own"], value)
+            row = self.match_payloads("/events/get-event-details/")[self.match.match_id]
+            self.assertEqual((row["team_results_only_own"], row["team_results_only"]), (value, resolved))
+
+    def test_set_switch_rejects_a_value_that_is_not_true_false_or_null(self):
+        resp = self.post(self.URL, {"match_id": self.match.match_id, "team_results_only": "maybe"})
+        self.assertEqual((resp.status_code, resp.json().get("code")), (400, "team_results_only_invalid"))
+
+    def test_set_switch_needs_a_match(self):
+        resp = self.post(self.URL, {"team_results_only": True})
+        self.assertEqual((resp.status_code, resp.json().get("code")), (400, "match_required"))
+
+    def test_set_switch_refuses_stranger(self):
+        _, stranger = _user("switchstranger")
+        resp = self.post(self.URL, {"match_id": self.match.match_id, "team_results_only": True}, token=stranger)
+        self.assertEqual((resp.status_code, resp.json().get("code")), (403, "not_permission_manage_results"))
+        self.match.refresh_from_db()
+        self.assertIsNone(self.match.team_results_only)
+
+    def test_set_switch_refuses_signed_out(self):
+        resp = Client().post(self.URL, data=json.dumps({"match_id": self.match.match_id, "team_results_only": True}),
+                             content_type="application/json")
+        self.assertEqual(resp.status_code, 401)
+
+    def test_set_switch_refuses_solo(self):
+        Event.objects.filter(pk=self.event.pk).update(participant_type="solo")
+        resp = self.post(self.URL, {"match_id": self.match.match_id, "team_results_only": True})
+        self.assertEqual((resp.status_code, resp.json().get("code")), (400, "endpoint_team_events"))
+
+
+class RefusingDoorsTests(TeamOnlyFixture):
+    """With this map's own switch ON, every door that writes PLAYER results refuses with a code."""
+
+    def setUp(self):
+        super().setUp()
+        Match.objects.filter(pk=self.match.pk).update(team_results_only=True)
+        self.match.refresh_from_db()
+
+    def multipart(self, path, data):
+        return Client().post(path, data=data, HTTP_AUTHORIZATION=f"Bearer {self.token}")
+
+    def assertRefused(self, resp, code="map_team_only"):
+        self.assertEqual(resp.status_code, 400, resp.content[:400])
+        self.assertEqual(resp.json().get("code"), code)
+
+    def test_log_upload_refused(self):
+        """The Capture client and the match-log upload both arrive here."""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        resp = self.multipart("/events/upload-team-match-result/", {
+            "match_id": self.match.match_id,
+            "file": SimpleUploadedFile("match.txt", b"TeamName: ALPHA SQUAD", content_type="text/plain")})
+        self.assertRefused(resp)
+        self.assertFalse(TournamentTeamMatchStats.objects.filter(match=self.match).exists())
+
+    # No AI key, so a regression that lets the request through can never reach Gemini from a test.
+    @override_settings(GEMINI_API_KEY="")
+    def test_ocr_upload_refused(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        resp = self.multipart("/events/upload-match-result-image/", {
+            "match_id": self.match.match_id,
+            "images": SimpleUploadedFile("shot.png", b"\x89PNG\r\n\x1a\n0000", content_type="image/png")})
+        self.assertRefused(resp)
+
+    def test_ocr_commit_refused(self):
+        from afc_ocr.services.commit import commit_team_result
+        from afc_tournament_and_scrims.team_only import TeamOnlyMap
+        with self.assertRaises(TeamOnlyMap):
+            commit_team_result(self.match, [])
+
+    def test_submission_refused(self):
+        Event.objects.filter(pk=self.event.pk).update(allow_team_result_submissions=True)
+        resp = self.post("/events/team-map-results/submit/", {
+            "match_id": self.match.match_id,
+            "results": {"placement": 1, "played": True, "players": []}}, token=None)
+        self.assertRefused(resp)
+
+    def test_approval_refused(self):
+        from afc_tournament_and_scrims.models import TeamMapResultSubmission
+        sub = TeamMapResultSubmission.objects.create(
+            match=self.match, tournament_team=self.tt_a, submitted_by=self.player_a,
+            submitted_payload={"placement": 1, "played": True, "players": []}, status="pending")
+        resp = self.post(f"/events/team-map-results/{sub.pk}/approve/", {})
+        self.assertRefused(resp)
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, "pending")
+
+    def test_manual_player_entries_refused(self):
+        body = {"match_id": self.match.match_id, "results": [
+            {"tournament_team_id": self.tt_a.tournament_team_id, "placement": 1, "played": True,
+             "players": [{"user_id": self.player_a.pk, "kills": 3, "played": True}]},
+            {"tournament_team_id": self.tt_b.tournament_team_id, "placement": 2, "played": True,
+             "players": [], "kills": 1}]}
+        self.assertRefused(self.post("/events/enter-team-match-result-manual/", body), "map_team_only_players")
+        self.assertRefused(self.post("/events/edit-match-result/", body), "map_team_only_players")
+        # The same map as team totals goes through.
+        body["results"][0] = {"tournament_team_id": self.tt_a.tournament_team_id, "placement": 1,
+                              "played": True, "players": [], "kills": 3}
+        self.assertEqual(self.post("/events/enter-team-match-result-manual/", body).status_code, 200)
+
+    def test_open_roster_capture_still_accepted(self):
+        """An open-roster event keeps every door it had: the map follows the event, the grid is
+        team-only, but the log upload is not refused for that reason."""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        Match.objects.filter(pk=self.match.pk).update(team_results_only=None)
+        Event.objects.filter(pk=self.event.pk).update(open_roster=True)
+        resp = self.multipart("/events/upload-team-match-result/", {
+            "match_id": self.match.match_id,
+            "file": SimpleUploadedFile("match.txt", b"TeamName: ALPHA SQUAD", content_type="text/plain")})
+        self.assertNotEqual(resp.json().get("code"), "map_team_only", resp.content[:400])
