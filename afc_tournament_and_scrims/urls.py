@@ -27,6 +27,14 @@ from .views_public_sponsors import (
 from .views_kill_feed import kill_stats
 # Team-only results, the per-map switch (inbox #684, owner 2026-12-23). See views_team_only.py.
 from .views_team_only import set_match_team_only
+# Team results spreadsheet: sample, group template, preview, commit (inbox #684). See
+# views_team_results_sheet.py; the format and rules live in team_results_sheet.py.
+from .views_team_results_sheet import (
+    team_sheet_commit,
+    team_sheet_preview,
+    team_sheet_sample,
+    team_sheet_template,
+)
 from .views_team_submissions import (
     approve_team_map_submission,
     my_team_map_results,
@@ -601,6 +609,11 @@ urlpatterns = [
     # Team-only results (inbox #684): a map's own "team results only" switch. Consumed by
     # MapTeamOnlySwitch.tsx on every results grid.
     path("set-match-team-only/", set_match_team_only, name="set_match_team_only"),
+    # Team results spreadsheet (inbox #684), consumed by TeamSheetUploadDialog.tsx.
+    path("team-sheet-sample/", team_sheet_sample, name="team_sheet_sample"),
+    path("team-sheet-template/", team_sheet_template, name="team_sheet_template"),
+    path("team-sheet-preview/", team_sheet_preview, name="team_sheet_preview"),
+    path("team-sheet-commit/", team_sheet_commit, name="team_sheet_commit"),
     path("team-map-results/submit/", submit_team_map_result, name="submit_team_map_result"),
     path("team-map-results/mine/", my_team_map_results, name="my_team_map_results"),
     # The maps a team may claim right now: only its own groups, only while they play (#379).

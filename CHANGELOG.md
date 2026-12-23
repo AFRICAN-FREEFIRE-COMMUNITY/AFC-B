@@ -18,6 +18,22 @@ At release time `node ~/.claude/skills/versioning/scripts/release.mjs next` prin
 rename `## Unreleased` to it, merge, then tag the merge commit. A version tag pushed with the wrong
 number is blocked before the push.
 
+## Unreleased
+
+### Added
+
+- Team results only (#684): an event, or a single map, can be scored from each team's finishing position and kills alone, with no players. New event field `team_results_only` (event contract, read public, written by the organizer); each map has its own switch through `POST events/set-match-team-only/` (`true`, `false`, or `null` to follow the event). Every match payload now carries `team_results_only`, `team_results_only_own` and `team_results_only_source`. Team rankings count these maps like any other; player stats get nothing from them.
+- Team results spreadsheet (#684): `GET events/team-sheet-sample/` (a filled example), `GET events/team-sheet-template/?group_id=` (the group's own teams and maps), `POST events/team-sheet-preview/` (matches every name, checks every map, saves nothing) and `POST events/team-sheet-commit/` (saves every map the sheet fills, all or nothing). xlsx or csv, 2 MB, read in memory and never stored.
+
+### Changed
+
+- On a map switched to team results only (by its own switch or the event's), the Capture and log upload, the screenshot reader and captains' own submissions are refused with code `map_team_only`, and manual entry refuses player rows (`map_team_only_players`). Open-roster events keep every door they had.
+
+### Fixed
+
+- Re-saving an already entered team-only or open-roster map from the results editor stored 0 kills: the edit save kept its own copy of the write and ignored the team's kill total. It now goes through the shared writer, which also stops it storing a player who sat out as played and queues their ranking update.
+- A Capture upload or a "count flagged kills" change anywhere in an event reset the typed kill totals of its team-only maps to 0. Typed totals are now kept and only rescored.
+
 ## v7.35.0 - 2026-12-15
 
 ### Changed
