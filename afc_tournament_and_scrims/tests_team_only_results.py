@@ -25,6 +25,7 @@ from afc_auth.models import SessionToken, User, UserProfile
 from afc_team.models import Team
 from afc_tournament_and_scrims.models import (
     Event,
+    Leaderboard,
     Match,
     StageGroups,
     Stages,
@@ -41,6 +42,11 @@ def _user(username, role="player"):
     )
     UserProfile.objects.create(user=u)
     return u, SessionToken.objects.create(user=u, token=f"tok_{username}").token
+
+
+# Kill point 2 and a placement table that is not the default, so a test that only "passes" because
+# both sides fell back to defaults cannot pass here.
+SCORING = {"placement_points": {"1": 12, "2": 9, "3": 8, "4": 7}, "kill_point": 2}
 
 
 @override_settings(GOOGLE_OAUTH_CLIENT_ID="gid", VENT_CLIENT_ID="", VENT_CLIENT_SECRET="")
@@ -73,8 +79,17 @@ class TeamOnlyFixture(TestCase):
             playing_date=date.today() + timedelta(days=1),
             playing_time=time(18, 0), teams_qualifying=4, match_count=2,
         )
-        self.match = Match.objects.create(group=self.group, match_number=1, match_map="Bermuda")
-        self.match2 = Match.objects.create(group=self.group, match_number=2, match_map="Purgatory")
+        self.leaderboard = Leaderboard.objects.create(
+            leaderboard_name="Group 1 LB", event=self.event, stage=self.stage, group=self.group,
+            creator=self.admin, placement_points=SCORING["placement_points"], kill_point=2.0,
+            leaderboard_method="manual",
+        )
+        self.match = Match.objects.create(
+            leaderboard=self.leaderboard, group=self.group, match_number=1, match_map="Bermuda",
+            scoring_settings=SCORING)
+        self.match2 = Match.objects.create(
+            leaderboard=self.leaderboard, group=self.group, match_number=2, match_map="Purgatory",
+            scoring_settings=SCORING)
         self.tt_a, self.player_a = self._competitor("ALPHA SQUAD")
         self.tt_b, self.player_b = self._competitor("BRAVO SQUAD")
 
@@ -209,3 +224,88 @@ class EveryMatchPayloadCarriesTheFieldsTests(TestCase):
         carried = sum(1 for ln in live if ln == "**team_only.match_fields(match, event),")
         self.assertGreaterEqual(payloads, 3)
         self.assertEqual(carried, payloads)
+
+
+# ── 4. one write door, and the typed-total stamp (plan Task 2) ───────────────────────────────────
+class WriteDoorTests(TeamOnlyFixture):
+    ENTER = "/events/enter-team-match-result-manual/"
+    EDIT = "/events/edit-match-result/"
+
+    def setUp(self):
+        super().setUp()
+        # A second player on ALPHA, so a map can have one player in and one sitting out.
+        self.bench, _ = _user("alphabench")
+
+    def save(self, path, match, results):
+        resp = self.post(path, {"match_id": match.match_id, "results": results})
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+
+    def team_row(self, match, tt):
+        return TournamentTeamMatchStats.objects.get(match=match, tournament_team=tt)
+
+    def snapshot(self, match):
+        """Every stored column of the map, minus the row ids a re-save necessarily changes."""
+        teams = sorted(
+            ({k: v for k, v in r.items() if k != "team_stats_id"}
+             for r in TournamentTeamMatchStats.objects.filter(match=match).values()),
+            key=lambda r: r["tournament_team_id"])
+        players = sorted(
+            ({k: v for k, v in r.items() if k not in ("player_stats_id", "team_stats_id")}
+             for r in TournamentPlayerMatchStats.objects.filter(team_stats__match=match).values()),
+            key=lambda r: r["player_id"])
+        return teams, players
+
+    def test_edit_keeps_team_level_kills(self):
+        """THE REPORTED HOLE: edit_match_result kept its own copy of the write and ignored the
+        team-level kills, so re-saving an entered team-only map stored 0."""
+        self.save(self.ENTER, self.match, [
+            {"tournament_team_id": self.tt_a.tournament_team_id, "placement": 1, "played": True, "players": [], "kills": 7},
+            {"tournament_team_id": self.tt_b.tournament_team_id, "placement": 2, "played": True, "players": [], "kills": 3},
+        ])
+        self.save(self.EDIT, self.match, [
+            {"tournament_team_id": self.tt_a.tournament_team_id, "placement": 1, "played": True, "players": [], "kills": 9},
+            {"tournament_team_id": self.tt_b.tournament_team_id, "placement": 2, "played": True, "players": [], "kills": 3},
+        ])
+        self.assertEqual(self.team_row(self.match, self.tt_a).kills, 9)
+        self.assertEqual(self.team_row(self.match, self.tt_b).kills, 3)
+
+    def test_edit_matches_enter(self):
+        """Four doors, one write: the same map through enter and through edit stores the same
+        columns, including a player who sat out and a team entered as a total."""
+        results = [
+            {"tournament_team_id": self.tt_a.tournament_team_id, "placement": 2, "played": True,
+             "bonus_points": 1, "penalty_points": 0,
+             "players": [{"user_id": self.player_a.pk, "kills": 4, "played": True},
+                         {"user_id": self.bench.pk, "kills": 0, "played": False}]},
+            {"tournament_team_id": self.tt_b.tournament_team_id, "placement": 1, "played": True,
+             "players": [], "kills": 5},
+        ]
+        self.save(self.ENTER, self.match, results)
+        entered = self.snapshot(self.match)
+        self.save(self.EDIT, self.match, results)
+        self.assertEqual(self.snapshot(self.match), entered)
+
+    def test_stamp_only_on_team_level_branch(self):
+        self.save(self.ENTER, self.match, [
+            {"tournament_team_id": self.tt_a.tournament_team_id, "placement": 2, "played": True,
+             "players": [{"user_id": self.player_a.pk, "kills": 4, "played": True}]},
+            {"tournament_team_id": self.tt_b.tournament_team_id, "placement": 1, "played": True,
+             "players": [], "kills": 5},
+        ])
+        self.assertFalse(self.team_row(self.match, self.tt_a).kills_typed_as_total)
+        self.assertTrue(self.team_row(self.match, self.tt_b).kills_typed_as_total)
+
+    def test_typed_total_scores_like_player_sum(self):
+        """Placement 3 and 6 kills score the same typed as a total or summed 4 + 2 from players."""
+        other = {"tournament_team_id": self.tt_b.tournament_team_id, "placement": 1, "played": True,
+                 "players": [], "kills": 0}
+        self.save(self.ENTER, self.match, [
+            {"tournament_team_id": self.tt_a.tournament_team_id, "placement": 3, "played": True,
+             "players": [], "kills": 6}, other])
+        self.save(self.ENTER, self.match2, [
+            {"tournament_team_id": self.tt_a.tournament_team_id, "placement": 3, "played": True,
+             "players": [{"user_id": self.player_a.pk, "kills": 4, "played": True},
+                         {"user_id": self.bench.pk, "kills": 2, "played": True}]}, other])
+        typed, summed = self.team_row(self.match, self.tt_a), self.team_row(self.match2, self.tt_a)
+        self.assertEqual((typed.kills, typed.total_points), (summed.kills, summed.total_points))
+        self.assertEqual(typed.total_points, 8 + 6 * 2)
