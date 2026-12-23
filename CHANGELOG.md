@@ -23,7 +23,7 @@ number is blocked before the push.
 ### Added
 
 - Team results only (#684): an event, or a single map, can be scored from each team's finishing position and kills alone, with no players. New event field `team_results_only` (event contract, read public, written by the organizer); each map has its own switch through `POST events/set-match-team-only/` (`true`, `false`, or `null` to follow the event). Every match payload now carries `team_results_only`, `team_results_only_own` and `team_results_only_source`. Team rankings count these maps like any other; player stats get nothing from them.
-- Team results spreadsheet (#684): `GET events/team-sheet-sample/` (a filled example), `GET events/team-sheet-template/?group_id=` (the group's own teams and maps), `POST events/team-sheet-preview/` (matches every name, checks every map, saves nothing) and `POST events/team-sheet-commit/` (saves every map the sheet fills, all or nothing). xlsx or csv, 2 MB, read in memory and never stored.
+- Team results spreadsheet (#684): `GET events/team-sheet-sample/` (a filled example), `GET events/team-sheet-template/?group_id=` (the group's own teams and maps), `POST events/team-sheet-preview/` (matches every name, takes the team picked by hand for a name that did not match, checks every map, saves nothing) and `POST events/team-sheet-commit/` (saves every map the sheet fills, all or nothing). xlsx or csv, 2 MB, read in memory and never stored.
 
 ### Changed
 
