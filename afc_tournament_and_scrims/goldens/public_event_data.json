@@ -62,6 +62,7 @@
   "is_waitlist_enabled": true,
   "waitlist_mode": "first_registered",
   "open_roster": false,
+  "team_results_only": false,
   "require_team_logo": false,
   "require_esport_images": false,
   "require_player_uid": true,

@@ -567,6 +567,11 @@
       "rule": "R87",
       "path": "afc_leaderboard/views.py",
       "reason": "standalone OCR read: the screenshot is read into memory for the OCR engine and never stored; its type comes from sniff_upload (2026-09-30) and validate_ocr_images refuses bytes that are not PNG / JPEG / WEBP"
+    },
+    {
+      "rule": "R79",
+      "path": "afc_tournament_and_scrims/views_team_results_sheet.py",
+      "reason": "SheetError.message: our own class (team_results_sheet.py), each one a written sentence with a code about the uploaded sheet (row, map, size, type). openpyxl and csv errors are caught there and replaced by a fixed sentence, so no library text reaches the user."
     }
   ],
   "auth": {

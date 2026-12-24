@@ -170,8 +170,16 @@ def write_team_result_row(*, match, tournament_team_id, row, ctx, frozen_roles):
     # no player list at all. The team-level value is used only when no player entry was posted,
     # so a row that names players can never be double counted. Ignored for a team that did not
     # play, exactly like the per-player kills above.
+    #
+    # TEAM-ONLY RESULTS (inbox #684, owner 2026-12-23) reuse this exact branch for any event or map
+    # switched to team results only, and for the team results spreadsheet. The row is STAMPED
+    # kills_typed_as_total when the team-level number was actually posted, so the recounts
+    # (views._recompute_team_kills_for_event, _fold_flagged_kills_into_saved_match) keep it instead
+    # of rebuilding it from player rows that do not exist.
+    kills_typed_as_total = False
     if not players and team_played:
         total_kills = int(row.get("kills") or 0)
+        kills_typed_as_total = "kills" in row
 
     points = scoring_lib.compute_team_points(
         placement_points=ctx["placement_points"],
@@ -206,6 +214,7 @@ def write_team_result_row(*, match, tournament_team_id, row, ctx, frozen_roles):
         penalty_points=penalty,
         total_points=points["total_points"],
         played=team_played,
+        kills_typed_as_total=kills_typed_as_total,
     )
 
     # Only entries that name a player become per-player rows. An unnamed slot has already

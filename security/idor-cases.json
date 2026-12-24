@@ -5341,6 +5341,29 @@
         ],
         "reason": "the judge is known by a personal code and then a signed cookie (kol_judge, its own salt), never by the session or an id in the address; a signed-in player without a code is a stranger here. The slug is the KOL edition's, carried in every judge's own link, so a judging round existing is not a secret: the ranking is"
       }
+    },
+    {
+      "name": "B cannot switch another organizer's map to team results only (events/set-match-team-only/, inbox #684). Event admins and the owning org's can_upload_results members only; an ordinary player is refused before the body is read",
+      "route": "events/set-match-team-only/",
+      "attempt": {
+        "as": "b",
+        "method": "POST",
+        "path": "/events/set-match-team-only/",
+        "expect": [
+          403,
+          404
+        ],
+        "body": {
+          "match_id": 1,
+          "team_results_only": true
+        }
+      },
+      "r88": {
+        "skip": [
+          "neighbours"
+        ],
+        "reason": "the map is named in the body, not the address; the ownership gate runs before the value is validated, so a real and a missing match differ only by 404 vs 403 from get_object_or_404, which reveals nothing the public event page does not already list"
+      }
     }
   ]
 }

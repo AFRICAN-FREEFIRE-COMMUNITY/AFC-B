@@ -64,6 +64,12 @@ def commit_team_result(match, final_rows: list):
         TournamentTeamMatchStats, UnmatchedTeamBlock, MatchKillFlag,
     )
     from afc_tournament_and_scrims import roster_roles
+    # TEAM-ONLY MAP (inbox #684): OCR writes PLAYER results, so a map switched to team results only
+    # is refused here, for every caller. afc_ocr.views.commit answers the exception's code.
+    from afc_tournament_and_scrims import team_only
+    _event = _get_event_for_match(match)
+    if _event is not None:
+        team_only.assert_player_doors_open(match, _event)
     # Deferred like every other cross-app import in this module, so the service layer never forms
     # a top-level import cycle with the views that import it lazily themselves.
     from afc_tournament_and_scrims.result_writes import write_team_result_row

@@ -31,6 +31,9 @@ from afc_tournament_and_scrims import board as live_board, duplicate_game
 # Open-roster events (owner 2026-09-11): the save-time side effect and the one-team-per-player
 # check every roster door shares. See afc_tournament_and_scrims/open_roster.py.
 from afc_tournament_and_scrims import open_roster
+# Team-only results (inbox #684, owner 2026-12-23): the one rule for whether a map takes team totals
+# only, shared by every match payload and every result door. See team_only.py.
+from afc_tournament_and_scrims import team_only
 from afc_tournament_and_scrims.event_player_image import pic_for_event
 # Role history (owner 2026-08-04): resolves the in-game role FROZEN on a player's event roster row so
 # every result path can stamp TournamentPlayerMatchStats.role_at_match. That stamp is what lets the
@@ -5693,6 +5696,9 @@ def get_event_details(request):
                     # say "this one is a 3D room" before the organizer posts the id and password.
                     "room_is_3d": match.room_is_3d,
                     "room_details_released": (match.room_details_released_at is not None) and _has_room,
+                    # Team-only results (inbox #684): the resolved mode of this map, from the one rule in
+                    # team_only.py, so no screen works it out itself.
+                    **team_only.match_fields(match, event),
                     "stats": list(stats),
                 })
 
@@ -6293,6 +6299,9 @@ def get_event_details_not_logged_in(request):
                     # reason: it is not a credential.
                     "room_is_3d": match.room_is_3d,
                     "room_details_released": (match.room_details_released_at is not None) and _has_room,
+                    # Team-only results (inbox #684): the resolved mode of this map, from the one rule in
+                    # team_only.py, so no screen works it out itself.
+                    **team_only.match_fields(match, event),
                     "stats": list(stats),
                 })
 
@@ -14718,6 +14727,9 @@ def get_all_leaderboard_details_for_event(request):
                     "room_name": match.room_name,
                     "room_password": match.room_password,
                     "room_is_3d": match.room_is_3d,
+                    # Team-only results (inbox #684): the resolved mode of this map, from the one rule in
+                    # team_only.py, so no screen works it out itself.
+                    **team_only.match_fields(match, event),
                     "stats": list(match_stats),
                     "scoring_settings": match.scoring_settings or {},
                 })
@@ -17338,6 +17350,12 @@ def enter_team_match_result_manual(request):
     if event.participant_type == "solo":
         return Response({"message": "This endpoint is for TEAM events only.", "code": "endpoint_team_events"}, status=400)
 
+    # TEAM-ONLY MAP (inbox #684): a map the event or map switch made team-only takes team totals,
+    # never player rows. Refused before anything is deleted or written.
+    _team_only_body = team_only.players_refusal(match, event, results_payload)
+    if _team_only_body:
+        return Response(_team_only_body, status=400)
+
     # ---------------- SCORING ----------------
     scoring = match.scoring_settings or {}
 
@@ -18009,17 +18027,20 @@ def edit_match_result(request):
     if event.participant_type == "solo":
         return Response({"message": "This endpoint is for TEAM events only.", "code": "endpoint_team_events"}, status=400)
 
+    # TEAM-ONLY MAP (inbox #684): a map the event or map switch made team-only takes team totals,
+    # never player rows. Refused before anything is deleted or written.
+    _team_only_body = team_only.players_refusal(match, event, results_payload)
+    if _team_only_body:
+        return Response(_team_only_body, status=400)
+
     # ---------------- SCORING ----------------
-    scoring = match.scoring_settings or {}
-
-    placement_points = {
-        int(k): int(v)
-        for k, v in (scoring.get("placement_points") or {}).items()
-    }
-
-    kill_point = float(scoring.get("kill_point", 1))
-    points_per_assist = float(scoring.get("points_per_assist", 0))
-    points_per_1000_damage = float(scoring.get("points_per_1000_damage", 0))
+    # Read through the shared writer's own helper, and BEFORE the destructive transaction below, so
+    # malformed settings answer 400 with the saved results untouched (a return inside atomic() after
+    # the delete would commit the delete).
+    try:
+        write_ctx = result_writes.scoring_context(match)
+    except ValueError as exc:
+        return Response({"message": str(exc), "code": "edit_match_result_refused"}, status=400)
 
     # ---------------- TEAM VALIDATION ----------------
     team_ids = [
@@ -18069,96 +18090,21 @@ def edit_match_result(request):
             )
 
     # ---------------- TRANSACTION ----------------
+    # THE SHARED WRITER (inbox #684, 2026-12-23). This endpoint kept its own copy of the write after
+    # enter_team_match_result_manual, the Capture log upload, the OCR commit and team submissions had
+    # all moved to result_writes.write_team_result_row, and the copy had drifted three ways:
+    #   - it ignored a team-level `kills` (players: []), so re-saving an entered team-only or
+    #     open-roster map stored 0 kills;
+    #   - it stored a player who sat out the map as played=True;
+    #   - it bulk-created player rows without queueing their ranking recalcs.
+    # tests_team_only_results.WriteDoorTests.test_edit_matches_enter now pins that enter and edit
+    # store the same columns for the same payload.
     with transaction.atomic():
 
-        # DELETE OLD RESULTS
+        # DELETE OLD RESULTS: the whole map, because a team dropped from the payload must lose its
+        # row. The shared writer then owns each remaining team's row.
         TournamentPlayerMatchStats.objects.filter(team_stats__match=match).delete()
         TournamentTeamMatchStats.objects.filter(match=match).delete()
-
-        team_stats_to_create = []
-
-        # ---------------- CREATE TEAM STATS ----------------
-        for team_item in results_payload:
-
-            tid = team_item.get("tournament_team_id")
-            tt = team_map.get(int(tid)) if tid else None
-
-            if not tt:
-                continue
-
-            team_played = bool(team_item.get("played", True))
-            placement = int(team_item.get("placement") or 0) if team_played else 0
-
-            players = team_item.get("players") or []
-
-            if not isinstance(players, list):
-                players = []
-
-            if not team_played:
-                for p in players:
-                    p["played"] = False
-
-            # Max-4-played is already validated above (before the delete) so there is no early
-            # return in this transaction body - keeping the delete + recreate atomic and safe.
-            played_players = [p for p in players if p.get("played", True)]
-
-            total_kills = sum(int(p.get("kills") or 0) for p in played_players)
-            total_damage = sum(int(p.get("damage") or 0) for p in played_players)
-            total_assists = sum(int(p.get("assists") or 0) for p in played_players)
-
-            bonus = int(team_item.get("bonus_points") or 0)
-            penalty = int(team_item.get("penalty_points") or 0)
-
-            # Shared team formula - the three point columns now come from scoring (no inline copy).
-            pts = scoring_lib.compute_team_points(
-                placement_points=placement_points, kill_point=kill_point,
-                points_per_assist=points_per_assist, points_per_1000_damage=points_per_1000_damage,
-                placement=placement, kills=total_kills, damage=total_damage, assists=total_assists,
-                bonus=bonus, penalty=penalty, played=team_played,
-            )
-
-            team_stats_to_create.append(
-                TournamentTeamMatchStats(
-                    match=match,
-                    tournament_team_id=tt.tournament_team_id,
-                    placement=placement,
-                    # NOTE: `kills` here is the sum of the POSTED player rows only. Any flagged or
-                    # attributed kills this team also owns are added back by the canonical
-                    # _recompute_team_kills_for_event call after this transaction - see the block at
-                    # the end of this view. Do not "simplify" that away.
-                    kills=total_kills,
-                    damage=total_damage,
-                    assists=total_assists,
-                    placement_points=pts["placement_points"],
-                    kill_points=pts["kill_points"],
-                    bonus_points=bonus,
-                    penalty_points=penalty,
-                    total_points=pts["total_points"],
-                    # `played` was omitted here until 2026-08-06, so a team the admin explicitly
-                    # unticked was stored with the model default True and this endpoint disagreed
-                    # with result_writes.write_team_result_row (which has always set it) for the
-                    # same input. Points were unaffected either way (a not-played team gets
-                    # placement 0 and no player rows), but the column lied about what happened,
-                    # and _recompute_team_kills_for_event reads ts.played back when it re-scores.
-                    played=team_played,
-                )
-            )
-
-        TournamentTeamMatchStats.objects.bulk_create(team_stats_to_create, batch_size=200)
-
-        # ---------------- FETCH CREATED TEAM STATS ----------------
-        created_stats_qs = TournamentTeamMatchStats.objects.filter(
-            match=match,
-            tournament_team_id__in=team_ids
-        )
-
-        created_map = {
-            ts.tournament_team_id: ts.team_stats_id
-            for ts in created_stats_qs
-        }
-
-        # ---------------- CREATE PLAYER STATS ----------------
-        player_rows = []
 
         # ROLE AT MATCH: the frozen per-event roster role, re-stamped on every EDIT. This endpoint
         # deletes and re-creates the match's player rows, which is precisely the case that would
@@ -18167,38 +18113,26 @@ def edit_match_result(request):
         # historical value however many times the result is edited. See roster_roles.py.
         edit_match_roles = roster_roles.frozen_roles_for_match(match)
 
+        created_stats_qs = []
+        player_rows = []
         for team_item in results_payload:
-
             tid = team_item.get("tournament_team_id")
-            ts_id = created_map.get(int(tid)) if tid else None
-
-            if not ts_id:
+            tt = team_map.get(int(tid)) if tid else None
+            if not tt:
                 continue
-
-            team_played = bool(team_item.get("played", True))
-            players = team_item.get("players") or []
-
-            for p in players:
-
-                user_id = p.get("user_id")
-
-                if not user_id:
-                    continue
-
-                played = bool(p.get("played", True)) and team_played
-
-                player_rows.append(
-                    TournamentPlayerMatchStats(
-                        team_stats_id=ts_id,
-                        player_id=int(user_id),
-                        kills=int(p.get("kills") or 0) if played else 0,
-                        damage=int(p.get("damage") or 0) if played else 0,
-                        assists=int(p.get("assists") or 0) if played else 0,
-                        role_at_match=edit_match_roles.get(int(user_id)),
-                    )
-                )
-
-        TournamentPlayerMatchStats.objects.bulk_create(player_rows, batch_size=500)
+            created_stats_qs.append(result_writes.write_team_result_row(
+                match=match,
+                tournament_team_id=tt.tournament_team_id,
+                row=team_item,
+                ctx=write_ctx,
+                frozen_roles=edit_match_roles,
+            ))
+            # Counted for the response only; the writer has already stored these rows.
+            player_rows.extend([
+                p for p in result_writes.normalise_players(
+                    team_item.get("players"), bool(team_item.get("played", True)))
+                if p["user_id"] is not None
+            ])
 
         match.result_inputted = True
 
@@ -22014,6 +21948,13 @@ def upload_team_match_result(request):
         if not _is_event_admin(admin) and not org_can_event(admin, "can_upload_results", event):
             return Response({"message": "Unauthorized.", "code": "upload_team_match_result_unauthorized"}, status=403)
 
+    # TEAM-ONLY MAP (inbox #684): Capture, the log file, OCR and captain submissions write PLAYER
+    # results, so a map switched to team results only (by its own switch or the event switch)
+    # refuses them. Open-roster events keep this door (team_only.refuses_player_doors).
+    _team_only_body = team_only.refusal(match, event)
+    if _team_only_body:
+        return Response(_team_only_body, status=400)
+
     if event.participant_type == "solo":
         return Response({"message": "This endpoint is for TEAM events only.", "code": "endpoint_team_events"}, status=400)
 
@@ -25427,6 +25368,13 @@ def upload_match_result_image(request):
     if not _is_event_admin(admin) and not org_can_event(admin, "can_upload_results", event):
         return Response({"message": "You do not have permission to manage results for this event.", "code": "not_permission_manage_results"}, status=403)
 
+    # TEAM-ONLY MAP (inbox #684): Capture, the log file, OCR and captain submissions write PLAYER
+    # results, so a map switched to team results only (by its own switch or the event switch)
+    # refuses them. Open-roster events keep this door (team_only.refuses_player_doors).
+    _team_only_body = team_only.refusal(match, event)
+    if _team_only_body:
+        return Response(_team_only_body, status=400)
+
     # -------- LEADERBOARD / SCORING --------
     leaderboard = match.leaderboard or Leaderboard.objects.filter(
         event=event, stage=match.group.stage, group=match.group
@@ -26403,7 +26351,11 @@ def _recompute_team_kills_for_event(event):
     non-flag kill has a player row - which is true of the UPLOAD path it was written for. It is NOT
     safe after manual entry, where an unnamed slot ("kills: 8" with no user_id) contributes to the
     team total and deliberately creates no player row; rebuilding there would erase those kills.
-    Manual writers use _fold_flagged_kills_into_saved_match instead."""
+    Manual writers use _fold_flagged_kills_into_saved_match instead.
+
+    TYPED TOTALS ARE KEPT (inbox #684, 2026-12-23): a row stamped kills_typed_as_total (a team-level
+    kills number from the team-only grid or the team results spreadsheet) keeps its stored kills and
+    is only rescored. Pinned by tests_team_only_results.RecountTests."""
     from django.db.models import Sum
 
     counted_by_key, attr_kills, attr_placement = _flagged_kill_contributions(event)
@@ -26441,8 +26393,14 @@ def _recompute_team_kills_for_event(event):
     for ts in qs:
         key = (ts.match_id, ts.tournament_team_id)
         seen.add(key)
-        rostered = rostered_by_row.get(ts.team_stats_id) or 0
-        new_kills = rostered + counted_by_key.get(key, 0) + attr_kills.get(key, 0)
+        if ts.kills_typed_as_total:
+            # TEAM-ONLY RESULTS (inbox #684): this row's kills were typed or uploaded as the team's
+            # whole total, with no player rows to rebuild from. Keep them and only rescore, or every
+            # Capture upload elsewhere in the event and every flag toggle would reset them to 0.
+            new_kills = ts.kills or 0
+        else:
+            rostered = rostered_by_row.get(ts.team_stats_id) or 0
+            new_kills = rostered + counted_by_key.get(key, 0) + attr_kills.get(key, 0)
         pts = _score(ts.match, ts.placement, new_kills, ts.damage, ts.assists,
                      ts.bonus_points or 0, ts.penalty_points or 0, ts.played)
         updated += 1   # counts rows RECOMPUTED (the callers' team_rows_recomputed), written or not
@@ -26524,6 +26482,10 @@ def _fold_flagged_kills_into_saved_match(event, match):
 
     updated = 0
     for ts in TournamentTeamMatchStats.objects.filter(match=match):
+        if ts.kills_typed_as_total:
+            # A typed team total (inbox #684) is the team's WHOLE kill count for the map; a flag left
+            # over from an earlier Capture upload of this map must not be added on top of it.
+            continue
         key = (ts.match_id, ts.tournament_team_id)
         extra = counted_by_key.get(key, 0) + attr_kills.get(key, 0)
         if not extra:
